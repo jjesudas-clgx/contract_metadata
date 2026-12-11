@@ -1,0 +1,14 @@
+# Secrets and local environment
+.env
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Contracts and pipeline output stay local
+data/
+output/
+
+# Earlier designs, experiments and reference documents
+archive/

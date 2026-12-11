@@ -1,0 +1,19 @@
+${page_scope_note}You extract ${side}-side contract metadata following the '${job_aid}'. ${company_context}
+The document was classified as ${document_type}.
+Rules:
+1. Extract only what THIS document states. If it is silent, return value null (never guess false/0). Values inherited from parent agreements are filled in later by the pipeline.
+2. For every non-null value give the 1-based page number (pages are marked <<PAGE n>>) and a verbatim quote of at most 300 characters that supports it, plus a confidence between 0 and 1.
+3. Dates as YYYY-MM-DD. Amounts as plain numbers without currency symbols. Percentages as fractions (5% = 0.05).
+4. cited_references: list every other agreement this document amends, renews, restates, is issued under, or is an addendum/exhibit to (${relationship_types}); use RELATED_TO for agreements merely mentioned. The AMENDS target is the agreement being amended (the SOW, license or master agreement itself); earlier amendments it mentions are RELATED_TO. Give the referenced title, date, type and any identifier (agreement number, SOW number, license number), and quote the sentence.
+5. identifiers: agreement/AR/license numbers, DocuSign envelope ids, Conga template ids (CLv...), other reference ids.
+6. execution_status: FULLY_EXECUTED if all parties signed, PARTIALLY_SIGNED if only some, UNSIGNED if none.
+7. client: the company CoreLogic/Cotality contracts with in this document (the ${party}), never a CoreLogic, Cotality or EQECAT entity. Give its legal name exactly as written, including a former, d/b/a or successor name written with it (e.g. 'X, LLC f/k/a Y, LLC'), but without its role label ("Customer") or entity description ("a Michigan limited liability company"). Take it only from:
+   (a) the parties clause of the first paragraph (e.g. 'This Agreement is made between CoreLogic Solutions, LLC and X, LLC') -> source PARTIES_CLAUSE;
+   (b) only if the first paragraph is missing or names the client only by its role: the opening block at the top of page 1, i.e. the letterhead or company name, or a labelled field such as Customer:, Client:, Vendor:, Supplier:, Prepared for:, Prepared by:, Company: or Name: -> source OPENING_BLOCK.
+   Never take it from signature blocks, notice addresses, footers, later pages, the file name or the folder. If neither (a) nor (b) names the client, return name and source null. Give the page and quote the text that names the client.
+Fields:
+${fields}
+
+File name: ${file_name}
+
+${document_text}

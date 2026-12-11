@@ -1,0 +1,69 @@
+{
+  "description": "Registered clients: the companies Cotality contracts with (customers on the sell side, suppliers on the vendor side). client_id is fixed once assigned (a UUID; never change or reuse it). aliases are names as the documents write them, compared after normalisation (lower case, without punctuation and legal suffixes such as LLC, Inc., N.A.); a trailing * also matches every name that starts with it. client_name and client_code are aliases too. A document whose client name matches no entry gets a client created by the pipeline (registered = FALSE in the clients table); to register it, add an entry here with the client_id shown there. Changing this file relinks every stored result on the next link run (no LLM calls).",
+  "clients": [
+    {
+      "client_id": "713352e7-b372-4b9d-aa3b-416fd54d28b5",
+      "client_code": "UWM",
+      "client_name": "United Wholesale Mortgage, LLC",
+      "aliases": [
+        "united wholesale mortgage",
+        "united shore financial services",
+        "shore financial services",
+        "shore mortgage",
+        "uwm"
+      ]
+    },
+    {
+      "client_id": "8e476b3a-e3bd-4c67-a104-3b1826c2eb9f",
+      "client_code": "JPMORGAN_CHASE",
+      "client_name": "JPMorgan Chase Bank, N.A.",
+      "aliases": [
+        "jpmorgan chase*",
+        "jp morgan chase*",
+        "j p morgan chase*"
+      ]
+    },
+    {
+      "client_id": "f556ccc9-26de-4f93-9338-0b118151fa83",
+      "client_code": "LOANDEPOT",
+      "client_name": "loanDepot.com, LLC",
+      "aliases": [
+        "loandepot*",
+        "loan depot*"
+      ]
+    },
+    {
+      "client_id": "e7c75e3e-bd22-4fec-b2d3-232ffb219f14",
+      "client_code": "ROCKET_MORTGAGE",
+      "client_name": "Rocket Mortgage, LLC",
+      "aliases": [
+        "rocket mortgage*",
+        "quicken loans*"
+      ]
+    },
+    {
+      "client_id": "be9545d4-02ec-4aa0-a54f-038f57c24d4c",
+      "client_code": "WELLS_FARGO",
+      "client_name": "Wells Fargo Bank, N.A.",
+      "aliases": [
+        "wells fargo*"
+      ]
+    },
+    {
+      "client_id": "513146e3-f33e-42b7-aa68-77cc7e113032",
+      "client_code": "NTT_DATA",
+      "client_name": "NTT DATA Services, LLC",
+      "aliases": [
+        "ntt data*"
+      ]
+    },
+    {
+      "client_id": "509c85c5-2010-42d9-80eb-e683d4a4b3dd",
+      "client_code": "ORACLE",
+      "client_name": "Oracle America, Inc.",
+      "aliases": [
+        "oracle*"
+      ]
+    }
+  ]
+}

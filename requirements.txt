@@ -1,0 +1,10 @@
+# Runtime dependencies of run_pipeline.py (Python 3.11+).
+# Install into the project virtual environment:  .venv\Scripts\python -m pip install -r requirements.txt
+google-cloud-bigquery>=3.25,<4
+google-auth>=2.30,<3
+requests>=2.32,<3
+pypdfium2>=4.30,<6
+pypdf>=5.0,<8
+python-docx>=1.1,<2
+pillow>=10,<14
+python-dotenv>=1.0,<2
