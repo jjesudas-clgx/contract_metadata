@@ -4,14 +4,13 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from core import charts, components, data
+from core import charts, components, data, graph
 from core.components import card_header, md
 
 KPI_HEIGHT = 172
 CHART_HEIGHT = 310
 TABLE_HEIGHT = 318
 PORTFOLIO_FIT_ROWS = 8  # Rows that fit in TABLE_HEIGHT without scrolling.
-GRAPH_PAGE = "app_pages/knowledge_graph.py"
 EXPLORE = ":material/hub: Explore"
 VIEW = ":material/side_navigation: View"
 
@@ -212,10 +211,8 @@ def client_section(docs: pd.DataFrame) -> None:
         )
         click = st.session_state.get("portfolio_click")
         if click is not None and 0 <= click.row < len(table):
-            params = {"focus": "Client", "client": str(table["client"].iloc[click.row])}
-            if components.current_side() != data.ALL_SIDES:
-                params[components.SIDE_KEY] = components.current_side()
-            st.switch_page(GRAPH_PAGE, query_params=params)
+            st.switch_page(components.GRAPH_PAGE, query_params=components.link_params(
+                focus=graph.FOCUS_CLIENT, client=str(table["client"].iloc[click.row])))
 
 
 @st.fragment
@@ -317,14 +314,18 @@ def queue_drawer(category: str, docs: pd.DataFrame, tz: str) -> None:
         hide_index=True,
         alt=f"Documents in the {category} queue",
     )
-    st.download_button(
-        "Download CSV",
-        data=lambda: data.to_csv(flagged),
-        file_name=f"review_queue_{category.lower().replace(' ', '_')}.csv",
-        mime="text/csv",
-        icon=":material/download:",
-        on_click="ignore",
-    )
+    with st.container(horizontal=True, gap="small"):
+        st.download_button(
+            "Download CSV",
+            data=lambda: data.to_csv(flagged),
+            file_name=f"review_queue_{category.lower().replace(' ', '_')}.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            on_click="ignore",
+        )
+        if st.button("Review these documents", icon=":material/rate_review:", type="primary",
+                     help="Open this queue in Human review, at its first document"):
+            components.open_queue(category)
 
 
 # ------------------------------------------------------------------ page

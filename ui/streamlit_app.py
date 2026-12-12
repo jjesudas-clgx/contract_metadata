@@ -7,7 +7,7 @@ Run it from the project root:
 import streamlit as st
 
 from core import ASSETS, data
-from core.components import SIDE_KEY, data_status, display_tz
+from core.components import SIDE_KEY, data_status, display_tz, reserve_page_sidebar
 
 st.set_page_config(
     page_title="Contract Intelligence · Cotality",
@@ -44,10 +44,8 @@ with st.sidebar:
         help="Sell-side contracts are agreements with Cotality's clients; vendor contracts are with its suppliers. "
              "The choice applies to every page.",
     )
-
-page.run()
-
-with st.sidebar:
+    # The footer is drawn before the page runs, so a long-running page (an assistant answer) doesn't displace it.
+    reserve_page_sidebar()
     st.divider()
     st.button(
         "Refresh data",
@@ -57,4 +55,9 @@ with st.sidebar:
         help=f"Read the latest results from BigQuery now instead of waiting for the {data.CACHE_MINUTES}-minute "
              "cache to expire.",
     )
-    data_status(data.load_dataset(), display_tz())
+    status = st.empty()
+    data_status(status, display_tz())
+
+page.run()
+
+data_status(status, display_tz(), data.load_dataset())

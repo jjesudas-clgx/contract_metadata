@@ -1,8 +1,9 @@
 """BigQuery access and data shaping for the UI.
 
-``load_dataset`` reads three result sets once per cache period: every document with its client and contract family,
-every relationship row and the client registry. The pages derive their KPIs, charts and graphs from these frames in
-pandas, so a page interaction never queries BigQuery.
+``load_dataset`` reads four result sets once per cache period: every document with its client and contract family,
+every relationship row, the client registry and the reviewers' decisions. The pages derive their KPIs, charts and
+graphs from these frames in pandas, so a page interaction never queries BigQuery (the Human review page reads the
+document under review's full row).
 """
 from __future__ import annotations
 
@@ -42,6 +43,7 @@ TYPE_LABELS = {
     "ADDENDUM": "Addendum",
     "NDA": "NDA",
     "SOFTWARE_LICENSE": "Software license",
+    "SAAS_SUBSCRIPTION": "SaaS subscription",
     "OTHER": "Other",
 }
 UNCLASSIFIED = "Unclassified"
@@ -80,9 +82,27 @@ MATCH_ORDER = [*MATCH_LABELS.values(), NO_CLIENT]
 SOURCE_LABELS = {"PARTIES_CLAUSE": "Parties clause", "OPENING_BLOCK": "Opening block of page 1"}
 
 STATUS_PROCESSED = "Processed"
+STATUS_REVIEWED = "Reviewed"
 STATUS_REVIEW = "Needs review"
 STATUS_FAILED = "Failed"
-STATUS_ORDER = [STATUS_PROCESSED, STATUS_REVIEW, STATUS_FAILED]
+STATUS_REJECTED = "Rejected"
+STATUS_ORDER = [STATUS_PROCESSED, STATUS_REVIEWED, STATUS_REVIEW, STATUS_FAILED, STATUS_REJECTED]
+
+# review_decisions.decision values (contract_pipeline.schema.REVIEW_DECISIONS) and how the UI names them.
+DECISION_LABELS = {
+    "APPROVED": "Approved",
+    "CORRECTED": "Corrected",
+    "REJECTED": "Rejected",
+    "REEXTRACT_REQUESTED": "Re-extraction requested",
+    "REOPENED": "Reopened",
+}
+# Decisions that leave the review open, with the follow-up item each adds: (issue, detail).
+PENDING_DECISIONS = {
+    "CORRECTED": ("Corrections awaiting approval", "Corrected by {reviewer}; approve it to finish the review"),
+    "REOPENED": ("Reopened by a reviewer", "Reopened by {reviewer}"),
+    "REEXTRACT_REQUESTED": ("Re-extraction requested",
+                            "{reviewer} asked for the file to be extracted again; run the pipeline for it"),
+}
 
 LINK_MATCHED = "Matched"
 LINK_AMBIGUOUS = "Ambiguous"
@@ -128,6 +148,12 @@ REVIEW_CATEGORIES = {
     "field": ReviewCategory(
         "Evidence check", "blue", ":material/troubleshoot:",
         "A value was extracted with low confidence, or its supporting quote was not found in the text.",
+    ),
+    # Not a pipeline prefix: the UI adds this item while a reviewer's decision leaves the review open.
+    "reviewer": ReviewCategory(
+        "Reviewer follow-up", "green", ":material/rate_review:",
+        "A reviewer saved corrections, reopened the document or asked for it to be extracted again. Approve or "
+        "reject it to finish the review.",
     ),
 }
 OTHER_CATEGORY = ReviewCategory("Other check", "gray", ":material/help:", "Review the document.")
@@ -176,7 +202,7 @@ _COMMON_COLUMNS = """document_id, file_name, gcs_uri, file_type, file_size_bytes
     client_id, client_name, client_name_source, client_match, document_type, document_subtype,
     classification_confidence, execution_status, agreement_name, agreement_effective_date, fully_executed_date,
     currency, extraction_confidence, needs_review, review_reasons, processing_status, error_message, extracted_at,
-    model_name, pipeline_version"""
+    row_updated_at, model_name, pipeline_version, prompt_version"""
 
 DOCUMENTS_SQL = """WITH docs AS (
   SELECT 'seller' AS side, {common}, account AS counterparty, expiration_date AS end_date,
@@ -203,12 +229,20 @@ FROM `{ds}.document_relationships`"""
 CLIENTS_SQL = """SELECT client_id, client_code, client_name, registered, name_aliases, updated_at
 FROM `{ds}.clients`"""
 
+DECISIONS_SQL = """SELECT decision_id, side, document_id, client_id, file_name, decision, reviewer, comment, changes,
+       extracted_at, decided_at
+FROM `{ds}.review_decisions`
+ORDER BY decided_at DESC"""
+DECISION_COLUMNS = ["decision_id", "side", "document_id", "client_id", "file_name", "decision", "reviewer", "comment",
+                    "changes", "extracted_at", "decided_at"]
+
 
 @dataclass(frozen=True)
 class Dataset:
     docs: pd.DataFrame
     rels: pd.DataFrame
     clients: pd.DataFrame
+    decisions: pd.DataFrame  # review_decisions, newest first (empty until a reviewer records one)
     loaded_at: datetime
     source: str  # project.dataset
 
@@ -220,7 +254,7 @@ def settings() -> Settings:
 
 # The gcloud CLI fallback credential is a static token valid for about an hour.
 @st.cache_resource(ttl="45m", show_spinner=False)
-def _client():
+def bq_client():
     s = settings()
     return bigquery_client(s.bq_project, s.bq_location)
 
@@ -229,24 +263,37 @@ def _frame(client, sql: str) -> pd.DataFrame:
     return client.query(sql).result().to_arrow(create_bqstorage_client=False).to_pandas()
 
 
+def _decisions_frame(client, sql: str) -> pd.DataFrame:
+    """The review_decisions rows; none before the first decision creates the table."""
+    from google.api_core.exceptions import NotFound
+
+    try:
+        return _frame(client, sql)
+    except NotFound:
+        return pd.DataFrame(columns=DECISION_COLUMNS)
+
+
 @st.cache_data(ttl=f"{CACHE_MINUTES}m", show_spinner=False)
 def load_dataset() -> Dataset:
     s = settings()
     ds = f"{s.bq_project}.{s.bq_dataset}"
-    client = _client()
+    client = bq_client()
     queries = {
-        "docs": DOCUMENTS_SQL.format(ds=ds, common=_COMMON_COLUMNS),
-        "rels": RELATIONSHIPS_SQL.format(ds=ds),
-        "clients": CLIENTS_SQL.format(ds=ds),
+        "docs": (_frame, DOCUMENTS_SQL.format(ds=ds, common=_COMMON_COLUMNS)),
+        "rels": (_frame, RELATIONSHIPS_SQL.format(ds=ds)),
+        "clients": (_frame, CLIENTS_SQL.format(ds=ds)),
+        "decisions": (_decisions_frame, DECISIONS_SQL.format(ds=ds)),
     }
     with ThreadPoolExecutor(max_workers=len(queries)) as pool:
-        futures = {name: pool.submit(_frame, client, sql) for name, sql in queries.items()}
+        futures = {name: pool.submit(read, client, sql) for name, (read, sql) in queries.items()}
         frames = {name: future.result() for name, future in futures.items()}
-    docs = _shape_documents(frames["docs"])
+    decisions = _shape_decisions(frames["decisions"])
+    docs = _shape_documents(frames["docs"], decisions)
     return Dataset(
         docs=docs,
         rels=_shape_relationships(frames["rels"], docs),
         clients=_shape_clients(frames["clients"]),
+        decisions=decisions,
         loaded_at=datetime.now(timezone.utc),
         source=ds,
     )
@@ -346,7 +393,38 @@ def clean_error(message: Any) -> str | None:
     return truncate(re.sub(r"^\w+:\s*", "", text), 220)
 
 
-def _shape_documents(df: pd.DataFrame) -> pd.DataFrame:
+def _shape_decisions(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.reindex(columns=DECISION_COLUMNS).copy()
+    for column in ("extracted_at", "decided_at"):
+        df[column] = pd.to_datetime(df[column], utc=True)
+    df["changes"] = df["changes"].map(
+        lambda value: [dict(c) for c in value] if isinstance(value, (list, tuple, np.ndarray)) else [])
+    df["decision_label"] = df["decision"].map(DECISION_LABELS).fillna(df["decision"])
+    return df.sort_values("decided_at", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def _current_decisions(df: pd.DataFrame, decisions: pd.DataFrame) -> pd.DataFrame:
+    """Each document's latest review decision, while it still applies: until the file is extracted again."""
+    latest = decisions.drop_duplicates(["side", "document_id"], keep="first")
+    latest = latest[["side", "document_id", "decision", "decided_at", "reviewer", "extracted_at"]].rename(
+        columns={"extracted_at": "decision_extracted_at"})
+    merged = df[["side", "document_id", "extracted_at"]].merge(latest, on=["side", "document_id"], how="left")
+    reviewed_at = merged["decision_extracted_at"]
+    applies = reviewed_at.eq(merged["extracted_at"]) | (reviewed_at.isna() & (merged["extracted_at"] <= merged["decided_at"]))
+    merged.loc[~applies, ["decision", "decided_at", "reviewer"]] = None
+    merged.index = df.index
+    return merged
+
+
+def _follow_up(category: str, decision: Any, reviewer: Any) -> list[tuple[str, str, str]]:
+    """The review item of a decision that leaves the review open, if the document's current decision is one."""
+    if decision not in PENDING_DECISIONS:
+        return []
+    issue, detail = PENDING_DECISIONS[decision]
+    return [(category, issue, detail.format(reviewer=reviewer if isinstance(reviewer, str) else "A reviewer"))]
+
+
+def _shape_documents(df: pd.DataFrame, decisions: pd.DataFrame | None = None) -> pd.DataFrame:
     df = df.copy()
     for column in ("ocr_used", "registered", "needs_review"):
         df[column] = _bool(df[column], False)
@@ -373,12 +451,29 @@ def _shape_documents(df: pd.DataFrame) -> pd.DataFrame:
     df["display_name"] = name.map(lambda s: truncate(str(s), 64))
     df["short_name"] = name.map(lambda s: truncate(str(s), 30))
 
+    # A reviewer's approval or rejection takes the document out of the review queue until it is extracted again;
+    # corrections, a reopen or a re-extraction request keep it in the queue until someone approves or rejects it.
+    current = _current_decisions(df, decisions if decisions is not None else _shape_decisions(pd.DataFrame()))
+    df["decision"] = current["decision"]
+    df["decision_label"] = current["decision"].map(DECISION_LABELS)
+    df["decided_at"] = pd.to_datetime(current["decided_at"], utc=True)
+    df["reviewer"] = current["reviewer"]
+    approved, rejected = df["decision"].eq("APPROVED"), df["decision"].eq("REJECTED")
+    pending = df["decision"].isin(list(PENDING_DECISIONS))
+    df["reextract_requested"] = df["decision"].eq("REEXTRACT_REQUESTED")
+    df["flagged"] = df["needs_review"]
+    df["needs_review"] = (df["flagged"] | pending) & ~(approved | rejected)
     df["status"] = np.select(
-        [df["processing_status"].eq("FAILED").to_numpy(), df["needs_review"].to_numpy()],
-        [STATUS_FAILED, STATUS_REVIEW],
+        [rejected.to_numpy(), df["processing_status"].eq("FAILED").to_numpy(), approved.to_numpy(),
+         df["needs_review"].to_numpy()],
+        [STATUS_REJECTED, STATUS_FAILED, STATUS_REVIEWED, STATUS_REVIEW],
         STATUS_PROCESSED,
     )
-    df["review_items"] = df["review_reasons"].map(lambda reasons: [parse_reason(r) for r in reasons])
+    follow_up = REVIEW_CATEGORIES["reviewer"].label
+    df["review_items"] = [
+        [parse_reason(r) for r in reasons] + _follow_up(follow_up, decision, reviewer)
+        for reasons, decision, reviewer in zip(df["review_reasons"], df["decision"], df["reviewer"])
+    ]
     df["review_categories"] = df["review_items"].map(
         lambda items: sorted({c for c, _, _ in items}, key=CATEGORY_ORDER.index))
     df["issues"] = df["review_items"].map(lambda items: [detail for _, _, detail in items])
@@ -517,7 +612,8 @@ _AUTO_BUCKETS = [
     (pd.Timedelta(days=730), "W", "week"),
 ]
 _FIXED_BUCKETS = {"Hour": ("h", "hour"), "Day": ("D", "day"), "Week": ("W", "week"), "Month": ("M", "month")}
-INTAKE_SERIES = ["Straight-through", STATUS_REVIEW, STATUS_FAILED]
+INTAKE_SERIES = ["Straight-through", STATUS_REVIEWED, STATUS_REVIEW, STATUS_FAILED, STATUS_REJECTED]
+_OPTIONAL_SERIES = {STATUS_REVIEWED, STATUS_REJECTED}  # shown once a reviewer has approved or rejected a document
 
 
 def _bucket(local: pd.Series, freq: str) -> pd.Series:
@@ -546,9 +642,9 @@ def intake_timeline(docs: pd.DataFrame, interval: str, tz: str) -> tuple[pd.Data
     """Documents uploaded per time bucket, by outcome, with the running total; and the bucket size in words."""
     local = docs["uploaded_at"].dt.tz_convert(tz).dt.tz_localize(None)
     valid = local.notna()
-    columns = ["bucket", *INTAKE_SERIES, "Total to date"]
     if not valid.any():
-        return pd.DataFrame(columns=columns), ""
+        return pd.DataFrame(columns=["bucket", *(s for s in INTAKE_SERIES if s not in _OPTIONAL_SERIES),
+                                     "Total to date"]), ""
     if interval in _FIXED_BUCKETS:
         freq, unit = _FIXED_BUCKETS[interval]
     else:
@@ -556,11 +652,13 @@ def intake_timeline(docs: pd.DataFrame, interval: str, tz: str) -> tuple[pd.Data
         freq, unit = next(((f, u) for limit, f, u in _AUTO_BUCKETS if span <= limit), ("M", "month"))
     buckets = _bucket(local[valid], freq)
     outcome = docs.loc[valid, "status"].replace({STATUS_PROCESSED: INTAKE_SERIES[0]})
-    counts = pd.crosstab(buckets, outcome).reindex(columns=INTAKE_SERIES, fill_value=0).rename_axis(columns=None)
+    series = [s for s in INTAKE_SERIES if s not in _OPTIONAL_SERIES or outcome.eq(s).any()]
+    columns = ["bucket", *series, "Total to date"]
+    counts = pd.crosstab(buckets, outcome).reindex(columns=series, fill_value=0).rename_axis(columns=None)
     step = {"W": "W-MON", "M": "MS"}.get(freq, freq)
     full = pd.date_range(buckets.min(), buckets.max(), freq=step)
     counts = counts.reindex(full, fill_value=0)
-    counts["Total to date"] = counts[INTAKE_SERIES].sum(axis=1).cumsum()
+    counts["Total to date"] = counts[series].sum(axis=1).cumsum()
     counts = counts.astype(int)
     counts.insert(0, "bucket", _bucket_labels(pd.DatetimeIndex(counts.index), freq))
     return counts.reset_index(drop=True)[columns], unit
@@ -691,7 +789,8 @@ def document_mix(docs: pd.DataFrame, by: str) -> pd.DataFrame:
 
 
 def review_items(docs: pd.DataFrame) -> pd.DataFrame:
-    """One row per review reason of each flagged document."""
+    """One row per review reason of each document awaiting review."""
+    docs = docs[docs["needs_review"]]
     rows = [
         (doc_id, category, issue, detail)
         for doc_id, items in zip(docs["document_id"], docs["review_items"])
@@ -776,3 +875,104 @@ def export_documents(docs: pd.DataFrame) -> bytes:
         "error": docs["error_short"],
         "gcs_uri": docs["gcs_uri"],
     }))
+
+
+# ------------------------------------------------------------------ repository views
+STATUS_QUEUED = "Queued"  # in the contracts bucket, not processed yet
+# How a link reads from the document it points to.
+INVERSE_RELATIONSHIP_LABELS = {
+    "AMENDS": "Amended by",
+    "AMENDS_AND_RESTATES": "Amended and restated by",
+    "RENEWS": "Renewed by",
+    "ADDENDUM_TO": "Has addendum",
+    "ISSUED_UNDER": "Governs",
+    "VERSION_OF": "Later version of",
+    "RELATED_TO": "Related to",
+}
+
+
+def version_chains(docs: pd.DataFrame) -> pd.DataFrame:
+    """Each document's place in its chain of versions, from ``superseded_by_document_id``: ``version`` (1 is the
+    earliest) and ``versions`` (how many versions the chain has)."""
+    newer = {doc: successor for doc, successor in zip(docs["document_id"], docs["superseded_by_document_id"])
+             if isinstance(successor, str) and successor != doc}
+    older: dict[str, list[str]] = {}
+    for doc, successor in newer.items():
+        older.setdefault(successor, []).append(doc)
+
+    numbers: dict[str, int] = {}
+
+    def number(doc: str, path: frozenset[str]) -> int:
+        if doc not in numbers:
+            earlier = [d for d in older.get(doc, []) if d not in path]
+            numbers[doc] = 1 + max((number(d, path | {doc}) for d in earlier), default=0)
+        return numbers[doc]
+
+    def latest(doc: str) -> str:
+        seen = {doc}
+        while doc in newer and newer[doc] not in seen:
+            doc = newer[doc]
+            seen.add(doc)
+        return doc
+
+    ids = docs["document_id"].tolist()
+    return pd.DataFrame(
+        {"version": [number(d, frozenset()) for d in ids], "versions": [number(latest(d), frozenset()) for d in ids]},
+        index=pd.Index(ids, name="document_id"),
+    )
+
+
+def linked_counts(rels: pd.DataFrame) -> pd.Series:
+    """How many other documents each document is linked to, counting matched links in either direction."""
+    matched = rels.loc[rels["status"].eq(LINK_MATCHED), ["from_document_id", "to_document_id"]]
+    pairs = pd.concat([
+        matched.set_axis(["document_id", "other"], axis=1),
+        matched[["to_document_id", "from_document_id"]].set_axis(["document_id", "other"], axis=1),
+    ])
+    pairs = pairs[pairs["document_id"] != pairs["other"]].drop_duplicates()
+    return pairs.groupby("document_id").size()
+
+
+def document_links(rels: pd.DataFrame, doc_id: str) -> pd.DataFrame:
+    """The documents linked to one document, read from it ("Amends", "Amended by"), then the agreements it cites
+    that are not in the repository. Columns: relationship, name, document_id (None for a citation) and status."""
+    matched = rels["status"].eq(LINK_MATCHED)
+    outgoing = rels[rels["from_document_id"].eq(doc_id) & matched]
+    incoming = rels[rels["to_document_id"].eq(doc_id) & matched & rels["from_document_id"].ne(doc_id)]
+    cited = rels[rels["from_document_id"].eq(doc_id) & rels["status"].isin([LINK_UNRESOLVED, LINK_AMBIGUOUS])]
+    columns = ["relationship", "name", "document_id", "status"]
+    parts = [
+        pd.DataFrame({"relationship": outgoing["relationship_label"], "name": outgoing["to_name"],
+                      "document_id": outgoing["to_document_id"], "status": outgoing["status"]}),
+        pd.DataFrame({"relationship": incoming["relationship"].map(INVERSE_RELATIONSHIP_LABELS)
+                      .fillna(incoming["relationship_label"]), "name": incoming["from_name"],
+                      "document_id": incoming["from_document_id"], "status": incoming["status"]}),
+        pd.DataFrame({"relationship": cited["relationship_label"], "name": cited["citation"],
+                      "document_id": None, "status": cited["status"]}),
+    ]
+    filled = [part for part in parts if not part.empty]
+    links = pd.concat(filled, ignore_index=True) if filled else pd.DataFrame(columns=columns)
+    return links.drop_duplicates(["relationship", "name", "document_id"]).reset_index(drop=True)[columns]
+
+
+def search_documents(docs: pd.DataFrame, text: str) -> pd.Series:
+    """Documents whose name, file name, client, counterparty or id contain every word of ``text`` (any case)."""
+    words = text.lower().split()
+    if not words:
+        return pd.Series(True, index=docs.index)
+    haystack = docs["display_name"].astype(str)
+    for column in ("agreement_name", "file_label", "client_label", "counterparty", "document_id"):
+        haystack = haystack + " " + docs[column].fillna("").astype(str)
+    haystack = haystack.str.lower()
+    mask = pd.Series(True, index=docs.index)
+    for word in words:
+        mask &= haystack.str.contains(word, regex=False)
+    return mask
+
+
+def size_text(size: Any) -> str:
+    """A file size in KB or MB."""
+    value = pd.to_numeric(size, errors="coerce")
+    if pd.isna(value):
+        return "—"
+    return f"{value / 1_000_000:,.1f} MB" if value >= 1_000_000 else f"{max(value / 1_000, 1):,.0f} KB"

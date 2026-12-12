@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from core import charts, components, data, graph
-from core.components import card_header, md
+from core.components import bullet_list, card_header, date_text, facts, md
 
 PANEL_HEIGHT = 720
 TABLE_HEIGHT = 330
@@ -49,22 +49,6 @@ def reset_filters() -> None:
 
 
 # ------------------------------------------------------------------ details panel
-def facts(rows: dict[str, Any]) -> None:
-    """Labelled values as a two-column table, skipping empty values."""
-    shown = {label: value for label, value in rows.items()
-             if not (value is None or value == "" or (pd.api.types.is_scalar(value) and pd.isna(value)))}
-    table = pd.DataFrame({"value": [md(v) for v in shown.values()]}, index=list(shown))
-    st.table(table, border="horizontal", hide_header=True)
-
-
-def date_text(value: Any) -> str | None:
-    return value.strftime("%d %b %Y") if hasattr(value, "strftime") and pd.notna(value) else None
-
-
-def bullet_list(items: list[str]) -> None:
-    st.markdown("\n".join(f"- {md(item)}" for item in items))
-
-
 def document_panel(doc: pd.Series, focus: str, selection: str | None, tz: str) -> None:
     st.markdown(f"**{md(doc['display_name'])}**")
     with st.container(horizontal=True, gap="small"):
@@ -96,6 +80,9 @@ def document_panel(doc: pd.Series, focus: str, selection: str | None, tz: str) -
         if not (focus == graph.FOCUS_CLIENT and selection == doc["client_label"]):
             st.button("Client view", icon=":material/domain:", on_click=focus_client, args=(doc["client_label"],),
                       help="Show every contract of this document's client")
+    if st.button("Review document", icon=":material/rate_review:", width="stretch",
+                 help="Open this document in Human review to check its metadata and parent agreement"):
+        components.open_review(doc)
 
 
 def client_panel(client: str, docs: pd.DataFrame, clients: pd.DataFrame, focus: str, selection: str | None) -> None:
@@ -161,10 +148,15 @@ def relationship_panel(rel: pd.Series, docs: pd.DataFrame) -> None:
     reason = rel["link_reason"]
     if isinstance(reason, str) and reason.strip():
         st.caption(md(reason.strip()))
-    with st.container(horizontal=True, gap="small"):
-        help_text = "Confirming and rejecting relationships arrives with the Human review module."
-        st.button("Confirm", icon=":material/check:", disabled=True, help=help_text, width="stretch")
-        st.button("Reject", icon=":material/close:", disabled=True, help=help_text, width="stretch")
+    source = docs[docs["document_id"] == rel["from_document_id"]]
+    if not source.empty:
+        parent = bool(rel["is_parent_link"])
+        if st.button(
+            "Review link" if parent else "Review citing document", icon=":material/rate_review:", width="stretch",
+            help=f"Open {rel['from_name']} in Human review, where you keep, change or remove the agreement it "
+                 "belongs to" + ("" if parent else ". This link is a citation, not its parent link."),
+        ):
+            components.open_review(source.iloc[0])
 
 
 def client_link_panel(doc: pd.Series) -> None:

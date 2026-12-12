@@ -17,7 +17,8 @@ MUTED = "#B8B0A3"
 ALERT = "#E5737F"
 INK = "#1E1405"
 SIDE_COLORS = {"Sell-side": "#0B6FC1", "Vendor": "#077982"}
-OUTCOME_COLORS = {"Straight-through": "#0B6FC1", data.STATUS_REVIEW: "#F0B113", data.STATUS_FAILED: "#D82D41"}
+OUTCOME_COLORS = {"Straight-through": "#0B6FC1", data.STATUS_REVIEWED: "#077982", data.STATUS_REVIEW: "#F0B113",
+                  data.STATUS_FAILED: "#D82D41", data.STATUS_REJECTED: "#8E8576"}
 RUNNING_TOTAL_COLOR = "#4C32DF"
 TYPE_COLORS = {
     "MSA": "#0B6FC1",
@@ -28,6 +29,7 @@ TYPE_COLORS = {
     "Addendum": "#BD26B3",
     "NDA": "#F0B113",
     "Software license": "#8805CB",
+    "SaaS subscription": "#4C32DF",
     "Other": "#8E8576",
     data.UNCLASSIFIED: MUTED,
 }
@@ -49,7 +51,8 @@ NAMED_COLORS: dict[data.BadgeColor, str] = {
     "gray": "#8E8576",
 }
 STATUS_COLORS: dict[str, data.BadgeColor] = {
-    data.STATUS_PROCESSED: "green", data.STATUS_REVIEW: "orange", data.STATUS_FAILED: "red"}
+    data.STATUS_PROCESSED: "green", data.STATUS_REVIEWED: "blue", data.STATUS_REVIEW: "orange",
+    data.STATUS_FAILED: "red", data.STATUS_REJECTED: "gray"}
 LINK_STATUS_COLORS: dict[str, data.BadgeColor] = {
     data.LINK_MATCHED: "green", data.LINK_AMBIGUOUS: "orange", data.LINK_UNRESOLVED: "red"}
 
@@ -71,6 +74,7 @@ def intake(timeline: pd.DataFrame) -> dict[str, Any]:
             "encode": {"x": "bucket", "y": outcome},
         }
         for outcome in data.INTAKE_SERIES
+        if outcome in timeline.columns
     ]
     running = {
         "name": "Total to date",
