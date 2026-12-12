@@ -1,7 +1,8 @@
 # BigQuery tables and columns
 
-What every table, view and column in `clgx-agfinanceag-app-dev-88a5.contract_metadata` holds, why it is there and how
-it is filled.
+What every table, view and column in `clgx-docintdisco-app-reg-79bd.contract_metadata` holds, why it is there and how
+it is filled. The `seller_extraction` and `vendor_extraction` tables in the same dataset are not written by the pipeline
+and are not described here.
 
 The pipeline ([README.md](README.md)) reads each contract, has Gemini classify it and extract its metadata, works out
 which client it belongs to, and links it to the agreements it amends, renews or is issued under. Everything it produces
@@ -15,8 +16,8 @@ Contents: [Overview](#overview) · [How the objects connect](#how-the-objects-co
 [Before you read the columns](#before-you-read-the-columns) ·
 [sell_side_contract_metadata](#sell_side_contract_metadata) · [vendor_contract_metadata](#vendor_contract_metadata) ·
 [clients](#clients) · [document_relationships](#document_relationships) · [document_hierarchy](#document_hierarchy) ·
-[Views and graph](#views-and-graph) · [Codes](#codes) · [Which column to use](#which-column-to-use) ·
-[Example queries](#example-queries)
+[review_decisions](#review_decisions) · [Views and graph](#views-and-graph) · [Codes](#codes) ·
+[Which column to use](#which-column-to-use) · [Example queries](#example-queries)
 
 ## Overview
 
@@ -27,12 +28,14 @@ Contents: [Overview](#overview) · [How the objects connect](#how-the-objects-co
 | `clients` | Table | Client | The companies Cotality contracts with, so that every document has a stable `client_id` and a readable `client_code`. |
 | `document_relationships` | Table | Link between two documents, or a citation not matched yet | Which document amends, renews or is issued under which: the edges of the contract trees. |
 | `document_hierarchy` | Table | Document | Where each document sits in its contract tree: parent, root (the contract family), depth, latest copy. |
+| `review_decisions` | Table | Reviewer decision | Who approved, rejected or corrected which document, when, and what they changed: the audit trail of the UI's Human review page. |
 | `documents` | View | Document of either side | Both document tables in one, with their common columns and the client's `client_code`. |
 | `document_clients` | View | Document that has a client | Document → client pairs for the graph. |
 | `contract_graph` | Property graph | – | GQL queries and the BigQuery Studio graph view over documents, clients and links. |
 
-The pipeline's **link** step writes the five tables. The views and the graph are definitions over the tables, not
-copies, so they always show the current rows.
+The pipeline's **link** step writes the first five tables. `review_decisions` is written only by the UI (the
+[Human review](README.md#user-interface) page), which also writes reviewers' corrections to the other tables. The
+views and the graph are definitions over the tables, not copies, so they always show the current rows.
 
 ## How the objects connect
 
@@ -41,14 +44,15 @@ clients.client_id  <───  client_id in every other table and view
 
 sell_side_contract_metadata ─┐
 vendor_contract_metadata    ─┴─ document_id ─┬─ document_hierarchy      document_id, parent_document_id, root_document_id
-                                             └─ document_relationships  from_document_id (child) -> to_document_id (parent)
+                                             ├─ document_relationships  from_document_id (child) -> to_document_id (parent)
+                                             └─ review_decisions        side + document_id (many decisions per document)
 ```
 
 | Key | Identifies | Where |
 | --- | --- | --- |
-| `document_id` | A document | Primary key of both document tables and of `document_hierarchy`. Also `from_document_id` and `to_document_id` in `document_relationships`, and `parent_document_id`, `root_document_id`, `ancestor_document_ids`, `superseded_by_document_id` in `document_hierarchy`. |
+| `document_id` | A document | Primary key of both document tables and of `document_hierarchy`. Also `from_document_id` and `to_document_id` in `document_relationships`, `parent_document_id`, `root_document_id`, `ancestor_document_ids`, `superseded_by_document_id` in `document_hierarchy`, and `document_id` in `review_decisions`. |
 | `client_id` | A client | Primary key of `clients`; in every other table. |
-| `side` | The document table: `seller` = `sell_side_contract_metadata`, `vendor` = `vendor_contract_metadata` | `document_relationships`, `document_hierarchy`, `documents`, `document_clients`. |
+| `side` | The document table: `seller` = `sell_side_contract_metadata`, `vendor` = `vendor_contract_metadata` | `document_relationships`, `document_hierarchy`, `review_decisions`, `documents`, `document_clients`. |
 | `root_document_id` | A contract family (a root document and everything under it) | `document_hierarchy`. |
 
 BigQuery does not enforce these keys (`PRIMARY KEY ... NOT ENFORCED`); the pipeline keeps them consistent. Documents
@@ -56,13 +60,13 @@ are only linked to documents of the same side and the same client.
 
 ## Before you read the columns
 
-- **What is filled today.** The pipeline runs with `--pages first --fields relationship`: it reads page 1 of each
-  document and extracts only the Job Aid fields needed to group documents into contract families (seller:
-  `agreement_id`, `agreement_name`, `agreement_type`, `account`, `agreement_effective_date`, `fully_executed_date`,
-  `customer_legal_entity_name`; vendor: `agreement_name`, `vendor_name`, `agreement_effective_date`,
-  `fully_executed_date`). The other Job Aid columns already exist but stay NULL until a run with `--fields all`, and
-  values that are usually on later pages (signature dates, fees, end dates) also need `--pages all`. All other columns
-  (client, file, classification, identifiers, links, review) are always filled.
+- **What is filled.** A run (default `--fields all`) extracts every Job Aid field with the contract team's metadata
+  extraction (`prompts/metadata_seller.txt`, `prompts/metadata_vendor.txt`), which reads the whole document. A field is
+  NULL when the document does not state it (source `NOT_FOUND`); fields whose system of record is Salesforce AR, Coupa
+  or an ERP are often not printed in the contract. The fields the linker uses to group documents into contract
+  families (column *Linker* below) are also read from page 1 by a second call, which fills them when the metadata
+  answer leaves them out. All other columns (client, file, classification, identifiers, links, review) are always
+  filled. A run with a named field set (`--fields relationship`) extracts only the *Linker* fields, from page 1.
 - **Job Aid.** The business definition of the contract fields: *Job Aid Metadata Validation Descriptions and Source of
   Truth (1JUN26)* for the sell side (42 fields) and *Vendor Contract Metadata Extraction & Source of Truth Job Aid
   (Rev 1.0, 07-AUG-2026)* for the vendor side (19 fields). Each field is one column.
@@ -71,8 +75,9 @@ are only linked to documents of the same side and the same client.
   state a field that *inherits*, the linker copies its parent's value and records `INHERITED` in `field_provenance`.
 - **Evidence.** Every extracted value has an entry in `field_provenance` with the page and the exact text it came
   from, so a reviewer can check it against the contract.
-- **Reviewer corrections are kept.** A reviewer can correct data in BigQuery and mark it `MANUAL`: a value through its
-  `field_provenance.source`, the client through `client_match`, a parent through `link_method`. Later runs keep it.
+- **Reviewer corrections are kept.** A reviewer corrects data on the UI's Human review page (or directly in BigQuery)
+  and it is marked `MANUAL`: a value through its `field_provenance.source`, the client through `client_match`, a parent
+  through `link_method`. Later runs keep it. Each decision made in the UI is also recorded in `review_decisions`.
 - **Reruns update rows.** A file always gets the same `document_id`, so a rerun updates its rows instead of adding new
   ones.
 
@@ -104,7 +109,7 @@ read less data.
 | `file_type` | STRING | `pdf`, `docx` or `doc`. |
 | `file_size_bytes` | INT64 | Size of the file in bytes. |
 | `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). First-page runs read only page 1, whatever this number. |
-| `ocr_used` | BOOL | TRUE when a page that was read has no text layer (a scan), so the model read the page image. |
+| `ocr_used` | BOOL | TRUE when a page that was read has no text layer (a scan), so the model read the page image (or, for a scan too large to attach, a model transcription of it). The metadata extraction reads every page. |
 | `uploaded_at` | TIMESTAMP | Last-modified time of the original file. |
 | `first_page_text` | STRING | Text of page 1. Kept to audit the classification and to recognise copies of the same document (a draft and the signed copy). NULL when page 1 is a scan without text. |
 | `document_text_uri` | STRING | Reserved for the cloud pipeline: `gs://` location of the full extracted text. Always NULL for the current local runs. |
@@ -124,20 +129,20 @@ read less data.
 | Column | Type | What it holds |
 | --- | --- | --- |
 | `counterparty_key` | STRING | The other party's name in a normalised form: `account` (or `customer_legal_entity_name` when `account` is empty), in lower case, without legal suffixes and d/b/a names ('Guy Carpenter & Company, LLC' → 'guy carpenter'). The linker uses it to find documents of the same counterparty, and the table is clustered by it. |
-| `counterparty_aliases` | ARRAY&lt;STRING&gt; | Other names of the same counterparty (former, d/b/a and predecessor names stated on page 1), normalised the same way, e.g. 'united shore financial services' for "United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC". It lets the linker match documents from before and after a company changed its name. |
+| `counterparty_aliases` | ARRAY&lt;STRING&gt; | Other names of the same counterparty (former, d/b/a and predecessor names stated in the counterparty name, in `customer_legal_entity_name` or on page 1), normalised the same way, e.g. 'united shore financial services' for "United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC". It lets the linker match documents from before and after a company changed its name. The linker also treats a name and a longer form of it ('convergint' and 'convergint technologies') as one counterparty. |
 
 ### Job Aid fields
 
 The 42 sell-side Job Aid fields, in Job Aid order. **Scope**: *Document* or *Deal*; *inherits* means the value is
-copied from the parent document when this document does not state it. **Filled now**: Yes for the fields of the
-current runs; the others stay NULL until a run with `--fields all`. A field whose system of record is Salesforce AR is
-filled only when the document prints it.
+copied from the parent document when this document does not state it. **Linker**: Yes for the fields the linker uses
+to group documents into contract families (the `relationship` field set). A field whose system of record is
+Salesforce AR is filled only when the document prints it.
 
-| # | Column | Type | What it holds | Scope | Filled now |
+| # | Column | Type | What it holds | Scope | Linker |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `agreement_id` | STRING | Agreement ID / AR number: the system or legacy reference number of the contract, exactly as printed (e.g. `00093478.0`, `10341.01`, `CW242792`). | Document | Yes |
 | 2 | `agreement_name` | STRING | The title of the contract as printed on page 1. | Document | Yes |
-| 3 | `agreement_type` | STRING | The category of the document: the label of `document_type` (e.g. `Amendment` for `AMENDMENT`, `Order Form` for `ORDER_FORM`), taken from the classification, not extracted. | Document | Yes |
+| 3 | `agreement_type` | STRING | The category of the document as the metadata extraction reads it (Master Agreement, Statement of Work, Order Form, Schedule, Amendment, NDA, Addendum or the document's own label); when it gives none, the label of `document_type` from the classification (e.g. `Amendment` for `AMENDMENT`; source `CLASSIFICATION`). | Document | Yes |
 | 4 | `account` | STRING | The customer legal entity of the agreement (never a Cotality/CoreLogic entity). | Deal, inherits | Yes |
 | 5 | `bu_code` | STRING | The internal business unit responsible for the contract (system of record: Salesforce AR). | Deal, inherits | |
 | 6 | `agreement_effective_date` | DATE | When the terms start. | Document | Yes |
@@ -172,7 +177,7 @@ filled only when the document prints it.
 | 35 | `template_id` | STRING | The Conga template the contract was generated from. | Document | |
 | 36 | `expiration_date` | DATE | The last day the contract is in effect. | Document | |
 | 37 | `expiration_notice` | STRING | Notice needed to tell the other party the contract will not renew. | Deal, inherits | |
-| 38 | `offshore_notification` | STRING | Whether the client must be told when work is done outside the home country. | Deal, inherits | |
+| 38 | `offshore_notification` | STRING | `Yes` when the client must be told when work is done outside the home country; NULL when the document is silent. | Deal, inherits | |
 | 39 | `offshore_restriction` | BOOL | TRUE when work or data storage outside the country is prohibited. | Deal, inherits | |
 | 40 | `subcontract_restriction` | BOOL | TRUE when subcontractors are restricted or need approval. | Deal, inherits | |
 | 41 | `customer_legal_entity_name` | STRING | The client's legal name as the Job Aid defines it. Used for `counterparty_key` when `account` is empty. | Deal, inherits | Yes |
@@ -188,7 +193,7 @@ and stay NULL; when they are extracted (`--fields all`), their `field_provenance
 | Column | Type | What it holds |
 | --- | --- | --- |
 | `identifiers` | STRUCT | Reference numbers found in the file name and the text, in four lists: `agreement_numbers` (agreement, Salesforce AR and license numbers, plus `agreement_id`), `docusign_envelope_ids`, `template_ids` (Conga templates; not used for linking because templates are shared across customers) and `other_ids` (e.g. ServiceNow SR numbers, Adobe Sign references). The linker matches citations and DocuSign envelopes on them. |
-| `field_provenance` | ARRAY&lt;STRUCT&gt; | The audit trail: one entry per extracted Job Aid field plus `client_name`, saying where the value came from. `field_name`; `source` (see [Codes](#field_provenancesource)); `source_document_id` (the parent when INHERITED); `page`; `evidence_quote` (the exact text); `confidence` (0–1); `quote_verified` (TRUE when the quote was found word for word in the document's text; NULL when it could not be checked, e.g. on a scanned page). |
+| `field_provenance` | ARRAY&lt;STRUCT&gt; | The audit trail: one entry per extracted Job Aid field plus `client_name`, saying where the value came from. `field_name`; `source` (see [Codes](#field_provenancesource)); `source_document_id` (the parent when INHERITED); `page`; `evidence_quote` (the text the value was read from); `confidence` (0–1); `quote_verified` (TRUE when the quote was found in the document's text, word for word apart from spacing, case and punctuation, or as its words in order with small gaps, which allows for table columns that the text layer interleaves; snippets joined with "..." are checked one by one; NULL when it could not be checked, e.g. on a scanned page; FALSE adds a review reason only for values of the relationship-field call, since the Job Aid metadata evidence often explains a derived value instead of quoting it). |
 | `extraction_confidence` | FLOAT64 | Average confidence of the values found in this document (0–1). |
 | `needs_review` | BOOL | TRUE when the row has at least one review reason or processing failed. Filter on it to get the review queue. |
 | `review_reasons` | ARRAY&lt;STRING&gt; | Why the row needs review, one entry per reason, each starting with `classification:`, `client:`, `field:`, `missing:`, `link:` or `processing:` (see [Review reasons](#review-reasons)). |
@@ -199,7 +204,7 @@ and stay NULL; when they are extracted (`--fields all`), their `field_provenance
 | --- | --- | --- |
 | `pipeline_version` | STRING | Version of the pipeline code that wrote the row, e.g. `3.0.0`. |
 | `model_name` | STRING | The models used: `<classification model>+<extraction model>`. |
-| `prompt_version` | STRING | Prompt version, pages read and field set, e.g. `v2-first-page-relationship`. A run extracts a file again when its `prompt_version` is out of date for the run's prompts, pages and field set (e.g. after a prompt change). |
+| `prompt_version` | STRING | Prompt version, pages read and field set, e.g. `v3-first-page-all` (v3: the Job Aid metadata call of the whole document, plus the classification and relationship fields from page 1). A run extracts a file again when its `prompt_version` is out of date for the run's prompts, pages and field set (e.g. after a prompt change). |
 | `processing_status` | STRING | `SUCCESS` or `FAILED`. |
 | `error_message` | STRING | Why processing failed (e.g. the file could not be read, or the model request was blocked). NULL on success. |
 | `extracted_at` | TIMESTAMP | When the file was classified and extracted (the LLM step). |
@@ -224,9 +229,9 @@ identifiers, evidence and review, and run information. The differences:
 
 ### Job Aid fields
 
-The 19 vendor Job Aid fields (the Job Aid numbers two fields #3). Scope and Filled now as for the sell side.
+The 19 vendor Job Aid fields (the Job Aid numbers two fields #3). Scope and Linker as for the sell side.
 
-| # | Column | Type | What it holds | Scope | Filled now |
+| # | Column | Type | What it holds | Scope | Linker |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `agreement_name` | STRING | Title of the vendor contract, master agreement, SOW or deal. | Document | Yes |
 | 2 | `subtype` | STRING | What the agreement is for: Software Licensing, SaaS/Cloud, Professional Services, Staff Augmentation, Hardware, Market Data, Facilities/Construction, Events, Security Services or Other. | Deal, inherits | |
@@ -237,9 +242,9 @@ The 19 vendor Job Aid fields (the Job Aid numbers two fields #3). Scope and Fill
 | 6 | `auto_renewal_term` | STRING | Length of each automatic extension, e.g. "12 months"; "None / Non-Renewing" when it does not renew. | Deal, inherits | |
 | 7 | `fully_executed_date` | DATE | When both CoreLogic and the vendor had signed. | Document | Yes |
 | 8 | `expiration_notice` | STRING | Notice CoreLogic must give to stop a renewal or terminate, e.g. "30 days prior to expiration". | Deal, inherits | |
-| 9 | `contract_value` | STRUCT | `acv` (annual contract value: spend over 12 months) and `tcv` (total committed spend over the term). | Document | |
+| 9 | `contract_value` | STRUCT | `acv` (annual contract value: spend over 12 months) and `tcv` (total committed spend over the term), from the metadata extraction's Contract ACV and Total Contract Value. | Document | |
 | 10 | `currency` | STRING | Currency for pricing, invoicing and payment (ISO code). | Deal, inherits | |
-| 11 | `fee_type` | STRING | The pricing model: Fixed Fee / Lump Sum, Time & Materials, SaaS / Subscription Recurring, Milestone-based, Tiered, Usage-based, Cost Plus Fee (GMP) or Other. | Deal, inherits | |
+| 11 | `fee_type` | STRING | The pricing model: Fixed Fee / Lump Sum, Time & Materials, SaaS / Subscription Recurring, Milestone-based, Tiered, Usage-based, Cost Plus Fee (GMP) or Other; several are joined with "; ". | Deal, inherits | |
 | 12 | `requestor` | STRING | The CoreLogic person who requested the purchase and owns the budget (system of record: Coupa / procurement intake). | Deal, inherits | |
 | 13 | `vendor_signatory_email` | STRING | Business email of the vendor's signer. | Document | |
 | 14 | `corelogic_signatory` | STRUCT | `name` and `title` of the CoreLogic person who signed. | Document | |
@@ -280,11 +285,12 @@ that MSA". These links are the edges of the contract trees and of `contract_grap
 the link chosen as its parent has `is_parent_link = TRUE` (at most one per document). A citation of an agreement that
 has not been uploaded yet is kept with `match_status = 'UNMATCHED'` and no `to_document_id`. It is matched
 automatically when that agreement arrives, without calling the model again. A parent found another way (same DocuSign
-envelope, earlier copy of the same document) or set by a reviewer gets a `:parent` row.
+envelope, earlier copy of the same document, a citation in an earlier copy of the document) or set by a reviewer gets
+a `:parent` row.
 
 | Column | Type | What it holds |
 | --- | --- | --- |
-| `relationship_id` | STRING | Primary key: `<side>:<from_document_id>:citation:<n>` for the document's n-th citation, or `<side>:<from_document_id>:parent` for a parent link that is not a citation (envelope, version or reviewer). |
+| `relationship_id` | STRING | Primary key: `<side>:<from_document_id>:citation:<n>` for the document's n-th citation, or `<side>:<from_document_id>:parent` for a parent link that is not one of its own citations (envelope, version, an earlier copy's citation or reviewer). |
 | `side` | STRING | `seller` or `vendor`: the document table both documents are in. |
 | `client_id` | STRING | The link's client: the from-document's client, otherwise the to-document's. |
 | `from_document_id` | STRING | The document that has the relationship, i.e. the child (the amendment, SOW, earlier copy, ...). |
@@ -335,6 +341,36 @@ family, to find everything under an MSA, or to keep only the latest copy of each
 | `is_latest_version` | BOOL | FALSE for an earlier copy (draft, partially signed) of a document that also exists as a later or signed copy. Filter on TRUE to count each contract once. |
 | `superseded_by_document_id` | STRING | For an earlier copy: the latest copy of the same document. |
 | `updated_at` | TIMESTAMP | When the linker last changed the row. |
+
+## review_decisions
+
+**Purpose:** the audit trail of human review: who looked at which document, what they decided, what they changed and
+why. The UI's Human review page appends one row per decision (both sides in one table) and never updates or deletes
+rows, so the table is the full history. The UI creates it on the first decision when it does not exist yet; until then
+there is no review history.
+
+The corrections themselves are not applied from this table. When a reviewer saves a change, the UI writes it straight
+to the document and relationship tables as a `MANUAL` value and relinks the document's contract family; the row here
+records the change (`changes`) for the audit trail.
+
+**Which decision counts.** A document's latest decision (by `decided_at`) sets its review status in the UI, as long as
+it is about the current extraction (`extracted_at` equals the document's `extracted_at`). `APPROVED` and `REJECTED` take
+the document out of the review queue; `CORRECTED`, `REEXTRACT_REQUESTED` and `REOPENED` keep it there until someone
+approves or rejects it. When the file is extracted again, the document's review starts over from its `needs_review`.
+
+| Column | Type | What it holds |
+| --- | --- | --- |
+| `decision_id` | STRING | Primary key: a random UUID (v4) per decision. |
+| `side` | STRING | `seller` or `vendor`: the document table the document is in. |
+| `document_id` | STRING | The reviewed document (`document_id` in the side's document table). |
+| `client_id` | STRING | The document's client after the decision, copied in. |
+| `file_name` | STRING | `file_name` of the document, copied in so the history reads without a join. |
+| `decision` | STRING | `APPROVED`, `REJECTED`, `CORRECTED`, `REEXTRACT_REQUESTED` or `REOPENED` (see [Codes](#decision)). |
+| `reviewer` | STRING | Who decided: the page's Reviewer box, which defaults to the signed-in user's email, otherwise the account running the UI. |
+| `comment` | STRING | The reviewer's note. Required for `REJECTED`. |
+| `changes` | ARRAY&lt;STRUCT&gt; | The corrections saved with the decision, one entry per changed value: `field_name` (a Job Aid column, `client_name`, `client_id`, `document_type`, `parent_document_id` or `parent_relationship`), `old_value` and `new_value` (as text; lists and structs as JSON; NULL when empty or cleared; `(automatic)` when the reviewer handed the client or the parent back to the linker). Empty when nothing was changed. |
+| `extracted_at` | TIMESTAMP | `extracted_at` of the document when it was reviewed: the extraction the decision is about. |
+| `decided_at` | TIMESTAMP | When the decision was recorded. |
 
 ## Views and graph
 
@@ -420,9 +456,9 @@ relationship *to-document*.
 
 | Code | Meaning |
 | --- | --- |
-| `REFERENCE_MATCH` | The from-document cites the to-document (by number, title, date or type) and the linker matched the citation to an uploaded document. |
+| `REFERENCE_MATCH` | The from-document cites the to-document (by number, title, date or type) and the linker matched the citation to an uploaded document. On a `:parent` row the citation is in an earlier copy of the from-document (the latest copy's own citations matched nothing, e.g. it cites only "the Agreement dated ..."); `link_reason` names that copy. |
 | `ENVELOPE` | No citation gave a parent, but the document (a SOW, order form or addendum) was signed in the same DocuSign envelope as exactly one possible parent. |
-| `VERSION_MATCH` | An earlier copy of the same document: same counterparty and type, and page 1 at least 85% similar (for scans: the same title and effective date). |
+| `VERSION_MATCH` | An earlier copy of the same document: same counterparty (or a longer form of its name) and type, and page 1 at least 85% similar (for scans: the same title and effective date). |
 | `MANUAL` | Set by a reviewer; the linker keeps it. |
 
 ### match_status
@@ -469,8 +505,21 @@ relationship *to-document*.
 | `DEFAULT` | Not stated in the document or its parent; the Job Aid default was used (`payment_terms` = Net 30). |
 | `NOT_FOUND` | Not stated on the pages read. |
 | `NOT_APPLICABLE` | The field does not apply to this document type (e.g. the fees of an NDA). |
-| `CLASSIFICATION` | Taken from the classification (`agreement_type`). |
+| `CLASSIFICATION` | Taken from the classification (`agreement_type`, when the document states no agreement type). |
 | `MANUAL` | Corrected by a reviewer; every later run keeps it. |
+
+### decision
+
+`review_decisions.decision`: what the reviewer decided. In the UI's queues, the latest decision about the current
+extraction counts.
+
+| Code | Meaning | Effect in the UI |
+| --- | --- | --- |
+| `APPROVED` | The metadata is correct, after the corrections in `changes`. | Leaves the review queue. |
+| `REJECTED` | The document is not usable as extracted; `comment` says why. | Leaves the review queue. |
+| `CORRECTED` | Corrections were saved but the review is not finished. | Stays in the queue as "Corrections awaiting approval". |
+| `REEXTRACT_REQUESTED` | The file should be extracted again (for example with every page). | Stays in the queue as "Re-extraction requested" until the file is extracted again, or someone approves or rejects it. |
+| `REOPENED` | A finished review was opened again. | Back in the queue as "Reopened by a reviewer". |
 
 ### Review reasons
 
@@ -494,14 +543,15 @@ the problem is solved (for example when the missing parent agreement is uploaded
 | --- | --- | --- |
 | Which client does a document belong to? | `client_id`, with `clients.client_code` or `client_name` | `client_name` in the document tables is the raw text from the document; `account` and `vendor_name` are Job Aid values. |
 | Who is the other party, as the Job Aid defines it? | `account` (seller), `vendor_name` (vendor) | The `documents` view has both as `counterparty`. |
-| What kind of document is it? | `document_type` | Seller `agreement_type` is the same as a label, `document_subtype` is free text, and `subtype` is a separate Job Aid field (not filled yet). |
+| What kind of document is it? | `document_type` | Seller `agreement_type` is the Job Aid category (the classification label when the document gives none), `document_subtype` is free text, and `subtype` is a separate Job Aid field. |
 | Which contract family is it in? | `document_hierarchy.root_document_id` | |
 | What is its parent? | `document_hierarchy.parent_document_id` | Or `document_relationships` with `is_parent_link = TRUE`. |
 | What does it cite? | `document_relationships` rows with its `from_document_id` | Includes agreements not uploaded yet (`UNMATCHED`). |
 | When does it start, get signed and end? | `agreement_effective_date`, `fully_executed_date`, `expiration_date` (seller) or `agreement_end_date` (vendor) | `uploaded_at`, `extracted_at` and `row_updated_at` are file and pipeline times, not contract dates. |
 | Is it signed? | `execution_status` | |
-| Does someone need to look at it? | `needs_review`, `review_reasons` | |
+| Does someone need to look at it? | `needs_review`, `review_reasons` | The UI also takes the latest `review_decisions` row into account (an approved document no longer needs review). |
 | Where did a value come from? | `field_provenance` | |
+| Who reviewed it, and what did they change? | `review_decisions` with its `side` and `document_id` | Newest first by `decided_at`. |
 
 ## Example queries
 
@@ -540,6 +590,16 @@ SELECT depth, file_name, document_type, parent_relationship
 FROM `contract_metadata.document_hierarchy`
 WHERE '<document_id>' IN UNNEST(ancestor_document_ids) AND is_latest_version
 ORDER BY depth, file_name;
+```
+
+The last 50 review decisions, with every value each one changed:
+
+```sql
+SELECT r.decided_at, r.reviewer, r.side, r.file_name, r.decision, r.comment, c.field_name, c.old_value, c.new_value
+FROM `contract_metadata.review_decisions` AS r
+LEFT JOIN UNNEST(r.changes) AS c
+WHERE r.decision_id IN (SELECT decision_id FROM `contract_metadata.review_decisions` ORDER BY decided_at DESC LIMIT 50)
+ORDER BY r.decided_at DESC, c.field_name;
 ```
 
 One client's contract trees in SQL: see [Clients in the README](README.md#clients).

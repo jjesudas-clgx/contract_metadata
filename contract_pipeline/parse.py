@@ -40,6 +40,7 @@ class ParsedDocument:
     identifiers: dict[str, list[str]] = field(default_factory=dict)
     total_pages: int | None = None  # pages of the original file (page_count = pages read)
     first_page_only: bool = False  # only page 1 of the original file was read
+    transcribed_pages: list[int] = field(default_factory=list)  # scanned pages whose text is a model transcription
 
     @property
     def page_count(self) -> int:

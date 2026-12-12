@@ -1,17 +1,19 @@
 """Contract metadata pipeline: contracts -> LiteLLM (classify + extract) -> BigQuery -> reports.
 
 Steps (default: all three, in this order):
-  extract  read each file (page 1 by default), classify it and extract the field set and the client name with the
-           LLM; the results are kept in output/results/, so a rerun only processes new or changed files. LiteLLM spend
-           is capped (--budget).
+  extract  read each file, classify it and extract its metadata with the LLM: by default every Job Aid field
+           (seller 42, vendor 19) from the whole document (the Job Aid metadata prompts), plus the client name,
+           identifiers and citations from page 1 (--pages) for linking. The results are kept in output/results/, so
+           a rerun only processes new or changed files. LiteLLM spend is capped (--budget).
   link     load the new results into BigQuery: the document table of each side, document_relationships,
            document_hierarchy (contract families, one client each) and clients (config/clients.json plus the
            unregistered clients the documents name). Editing config/clients.json relinks every stored result.
   export   CSVs of the tables, family_trees.txt (per client) and summary.json in output/reports/.
 
 Examples:
-  python run_pipeline.py                                   # both sides, page 1, relationship fields
+  python run_pipeline.py                                   # both sides: all fields, relationships from page 1
   python run_pipeline.py --side vendor --only "Ntt Data" --limit 2
+  python run_pipeline.py --fields relationship             # only the fields used for linking (page 1, cheaper)
   python run_pipeline.py --steps link,export               # load new results, refresh reports; no LLM calls
   python run_pipeline.py --steps link --reload             # reload every stored result (e.g. after a table reset)
 Settings (LiteLLM key, BigQuery dataset, input folders) come from .env; see .env.example.
@@ -46,9 +48,11 @@ def _parse_args(argv) -> argparse.Namespace:
     ap.add_argument("--side", choices=[*SIDES, "both"], default="both")
     ap.add_argument("--steps", default=",".join(STEPS), help="comma-separated subset of: %(default)s")
     ap.add_argument("--pages", choices=["first", "all"], default="first",
-                    help="read only page 1 of each PDF (default) or every page")
-    ap.add_argument("--fields", default="relationship",
-                    help=f"field set from config/<side>.json 'field_sets', or '{ALL_FIELDS}' (default: %(default)s)")
+                    help="pages the classification and linking extraction read: page 1 of each PDF (default) or every "
+                         "page; the Job Aid metadata call always reads every page")
+    ap.add_argument("--fields", default=ALL_FIELDS,
+                    help=f"field set from config/<side>.json 'field_sets' (e.g. relationship), or '{ALL_FIELDS}': every "
+                         "Job Aid field, with the metadata call (default: %(default)s)")
     ap.add_argument("--only", help="only files whose path (relative to the input folder) contains this text")
     ap.add_argument("--limit", type=int, help="at most this many files per side")
     ap.add_argument("--workers", type=int, default=4, help="parallel LLM requests (default: %(default)s)")
@@ -87,7 +91,8 @@ def _extract(args, settings: Settings, cfgs: dict, sides: list[str], results: Lo
     """Returns False when the run stopped early (budget cap) or files could not be processed."""
     ledger = BudgetLedger(settings.ledger_path, args.budget if args.budget is not None else settings.budget_usd)
     llm = LiteLLMClient(settings.litellm_api_base, settings.litellm_api_key, ledger, model=settings.litellm_model,
-                        reasoning_effort=args.reasoning_effort or settings.reasoning_effort)
+                        reasoning_effort=args.reasoning_effort or settings.reasoning_effort,
+                        transcript_dir=settings.transcripts_dir)
     spent_before = ledger.spent
     key_before = llm.key_info()
     ok = True

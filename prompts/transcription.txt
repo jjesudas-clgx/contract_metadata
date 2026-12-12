@@ -1,0 +1,5 @@
+The attached PDF holds $count scanned page(s) of the document "$file_name": pages $page_list of the original document, in this order.
+
+Transcribe the text of every attached page exactly as written: keep the wording, numbers, amounts, dates, names, headings and line breaks; read tables row by row with the cells of a row separated by " | "; write handwritten entries as written and signatures as [signature]; write [illegible] for text that cannot be read. Do not summarize, translate, correct or reorder anything, and do not add text that is not on the page.
+
+Return ONLY a JSON object: {"pages": [{"page": <page number in the original document>, "text": "<the page's text>"}]} with one entry per attached page, in order.

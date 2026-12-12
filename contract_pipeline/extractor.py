@@ -1,5 +1,10 @@
 """Stage 1: one file -> one result row (classification, Job Aid fields, client name, identifiers, citations).
 
+Up to three LLM calls per file: classification and extraction (the client name, identifiers, citations and the
+"relationship" fields used for linking) read page 1 or every page (--pages); with the full field set, the Job Aid
+metadata call (metadata.py) then reads the whole document for every Job Aid field, and its answer takes precedence
+over the extraction call's.
+
 No BigQuery access here. The result is the document-table row plus cited_references (what the document says it
 amends, is issued under, ...). The linker (stage 2) resolves the client name to client_id, turns the citations into
 document_relationships rows, builds document_hierarchy, resolves inherited values and applies defaults.
@@ -15,6 +20,7 @@ from . import PIPELINE_VERSION
 from .clients import CLIENT_NAME_SOURCES
 from .config import SideConfig
 from .llm import BudgetExceeded, LLMClient
+from .metadata import map_answer
 from .normalize import (coerce, counterparty_aliases, counterparty_key, is_empty, is_own_entity, legal_name_key,
                         normalize_currency, normalize_payment_terms, to_date, to_int, to_str, verify_quote)
 from .parse import ParsedDocument, parse_bytes
@@ -46,9 +52,15 @@ def counterparty_name(cfg: SideConfig, row: dict) -> str | None:
 
 
 def aliases_of(cfg: SideConfig, row: dict) -> list[str]:
-    """counterparty_aliases of a row: former and d/b/a names stated in its counterparty name or on page 1."""
-    return counterparty_aliases(row.get("first_page_text"), counterparty_name(cfg, row), row.get("counterparty_key"),
-                                cfg.own_entities)
+    """counterparty_aliases of a row: former and d/b/a names stated in its counterparty name, in its fallback name
+    field (e.g. account 'Shore Financial Services, Inc.' with legal name '... dba Shore Mortgage') or on page 1."""
+    name = counterparty_name(cfg, row)
+    key = row.get("counterparty_key") or counterparty_key(name)
+    names = [name, row.get(cfg.counterparty_fallback_field) if cfg.counterparty_fallback_field else None]
+    out = set()
+    for n in dict.fromkeys(x for x in names if x):
+        out.update(counterparty_aliases(row.get("first_page_text"), n, key, cfg.own_entities))
+    return sorted(out - {key})
 
 
 def empty_row(cfg: SideConfig) -> dict:
@@ -62,6 +74,14 @@ def provenance(field_name: str, source: str, **kw) -> dict:
          "evidence_quote": None, "confidence": None, "quote_verified": None}
     p.update(kw)
     return p
+
+
+def canonical(f, value):
+    """A field value as the tables store it: coerced to the field's type, then in canonical form (e.g. 'Net 30')."""
+    val = coerce(value, f.type, f.struct_fields)
+    if f.name in _POST and val:
+        val = _POST[f.name](val)
+    return val
 
 
 def _conf(v) -> float | None:
@@ -102,6 +122,17 @@ def _merge_identifiers(doc: ParsedDocument, llm_ids: dict | None, row: dict) -> 
         out["template_ids"].add(row["template_id"])
     out["docusign_envelope_ids"] = {x.upper() for x in out["docusign_envelope_ids"]}
     return {k: sorted(v) for k, v in out.items()}
+
+
+def add_own_identifiers(row: dict) -> None:
+    """Add the row's agreement_id and template_id (sell side) to its identifiers, as extraction does: after a reviewer
+    corrects either, citations of the corrected id match the document."""
+    ids = row.get("identifiers") or {k: [] for k in ID_KINDS}
+    for name, kind in (("agreement_id", "agreement_numbers"), ("template_id", "template_ids")):
+        value = row.get(name)
+        if value and value not in (ids.get(kind) or []):
+            ids[kind] = sorted({*(ids.get(kind) or []), value})
+    row["identifiers"] = ids
 
 
 def _clean_reference(cfg: SideConfig, ref: dict) -> dict | None:
@@ -159,17 +190,19 @@ def _client(cfg: SideConfig, item: dict | None, doc: ParsedDocument, doc_id: str
 def process_document(cfg: SideConfig, data: bytes, file_name: str, *, llm: LLMClient, source_uri: str | None = None,
                      uploaded_at: str | None = None, first_page_only: bool = False, now: str | None = None
                      ) -> tuple[dict, ParsedDocument | None]:
-    """Returns (row, parsed document). data is the whole original file; first_page_only reads only its page 1.
+    """Returns (row, parsed document). data is the whole original file; first_page_only makes the classification
+    and extraction calls read only its page 1 (the metadata call always reads every page).
     An unparseable file or a failed LLM call (e.g. a guardrail block) gives a FAILED row with the reason;
     BudgetExceeded propagates so the caller can stop the run."""
     now = now or utcnow()
     common = dict(source_uri=source_uri, uploaded_at=uploaded_at, llm=llm, first_page_only=first_page_only, now=now)
     try:
         doc = parse_bytes(data, file_name, first_page_only=first_page_only)
+        full = parse_bytes(data, file_name) if cfg.metadata_call and doc.first_page_only else doc
     except Exception as exc:  # unsupported / corrupt file: keep it visible in the table for review
         return failed_row(cfg, data, file_name, f"parse: {exc}", **common), None
     try:
-        row = _extract(cfg, data, file_name, doc, llm, source_uri=source_uri, uploaded_at=uploaded_at,
+        row = _extract(cfg, data, file_name, doc, llm, full=full, source_uri=source_uri, uploaded_at=uploaded_at,
                        first_page_only=first_page_only, now=now)
     except BudgetExceeded:
         raise
@@ -179,11 +212,14 @@ def process_document(cfg: SideConfig, data: bytes, file_name: str, *, llm: LLMCl
     return row, doc
 
 
-def _extract(cfg: SideConfig, data: bytes, file_name: str, doc: ParsedDocument, llm: LLMClient, *, source_uri,
-             uploaded_at, first_page_only, now) -> dict:
+def _extract(cfg: SideConfig, data: bytes, file_name: str, doc: ParsedDocument, llm: LLMClient, *,
+             full: ParsedDocument | None = None, source_uri, uploaded_at, first_page_only, now) -> dict:
+    """doc: the pages the classification and extraction calls read; full: the whole document (metadata call)."""
+    full = full or doc
     row = _base_row(cfg, data, file_name, source_uri, uploaded_at, llm, first_page_only, now)
     doc_id = row["document_id"]
-    row.update(file_type=doc.file_type, page_count=doc.total_pages, ocr_used=doc.ocr_needed,
+    row.update(file_type=doc.file_type, page_count=doc.total_pages,
+               ocr_used=doc.ocr_needed or (cfg.metadata_call and full.ocr_needed),
                first_page_text=(doc.page_texts[0] if doc.page_texts else None) or None)
     rules = cfg.review_rules
     reasons: list[str] = []
@@ -203,27 +239,29 @@ def _extract(cfg: SideConfig, data: bytes, file_name: str, doc: ParsedDocument, 
 
     ext = llm.extract(cfg, doc, dtype) or {}
     values = ext.get("fields") or {}
+    meta = map_answer(cfg, llm.extract_metadata(cfg, full) or {}) if cfg.metadata_call else {}
     na = cfg.not_applicable_for(dtype)
     prov, found = [], []
     for f in cfg.fields:
-        if f.from_classification:
-            row[f.name] = cfg.doc_type_label(dtype)
-            prov.append(provenance(f.name, "CLASSIFICATION", source_document_id=doc_id, confidence=cconf))
-            continue
-        if f.name in na:
+        if f.name in na and not f.from_classification:
             row[f.name] = empty_value(f)
             prov.append(provenance(f.name, "NOT_APPLICABLE"))
             continue
-        item = values.get(f.name) or {}
-        val = coerce(item.get("value"), f.type, f.struct_fields)
-        if f.name in _POST and val:
-            val = _POST[f.name](val)
+        # the metadata call's answer (null included) wins; the extraction call's when the metadata call omitted it
+        m = meta.get(f.name)
+        from_meta = bool(m and m["answered"])
+        item, src = (m, full) if from_meta else (values.get(f.name) or {}, doc)
+        val = canonical(f, item.get("value"))
+        if is_empty(val) and f.from_classification:
+            row[f.name] = cfg.doc_type_label(dtype)
+            prov.append(provenance(f.name, "CLASSIFICATION", source_document_id=doc_id, confidence=cconf))
+            continue
         if is_empty(val):
             row[f.name] = empty_value(f)
             prov.append(provenance(f.name, "NOT_FOUND"))
             continue
         page, quote, conf = to_int(item.get("page")), to_str(item.get("quote")), _conf(item.get("confidence"))
-        verified = None if page in doc.sparse_pages else verify_quote(quote, doc.page_texts, page)
+        verified = None if page in src.sparse_pages else verify_quote(quote, src.page_texts, page)
         row[f.name] = val
         prov.append(provenance(f.name, "DOCUMENT", source_document_id=doc_id, page=page,
                                evidence_quote=quote[:1000] if quote else None, confidence=conf, quote_verified=verified))
@@ -231,7 +269,8 @@ def _extract(cfg: SideConfig, data: bytes, file_name: str, doc: ParsedDocument, 
             found.append(conf)
             if conf < rules.get("min_field_confidence", 0.7):
                 reasons.append(f"field: low confidence {f.name} ({conf})")
-        if verified is False:
+        # the metadata call's evidence may explain a derived value (signatures, arithmetic) instead of quoting it
+        if verified is False and not from_meta:
             reasons.append(f"field: evidence quote not found in document text for {f.name}")
 
     client, client_prov, client_conf, client_reasons = _client(cfg, ext.get("client"), doc, doc_id)

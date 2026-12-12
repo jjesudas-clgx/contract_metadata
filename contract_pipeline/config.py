@@ -2,7 +2,9 @@
 
 The JSON config is the single source of truth: the table columns, the LLM response schemas, the prompts'
 field list, normalisation and inheritance all derive from it. A config's "field_sets" name subsets of its fields
-(e.g. "relationship"); "all" is every field.
+(e.g. "relationship"); "all" is every field. With "all", the Job Aid metadata call (prompts/<metadata_prompt>.txt,
+see metadata.py) reads the whole document for every field, and the extraction call only asks for the
+"relationship" fields (plus the client name, identifiers and citations used for linking).
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from typing import Any
 from .settings import CONFIG_DIR
 
 ALL_FIELDS = "all"
+RELATIONSHIP_FIELDS = "relationship"  # the fields the extraction call asks for when the metadata call runs
 
 # Relationships that make the referenced document the *parent* of the citing document,
 # in priority order (immediate parent first). RELATED_TO is informational only.
@@ -35,6 +38,9 @@ class FieldSpec:
     from_classification: bool = False
     struct_fields: tuple[tuple[str, str], ...] = ()
     struct_field_descriptions: tuple[tuple[str, str], ...] = ()  # (sub-field name, description)
+    # where the metadata call's answer comes from: {"key": k} (default: the field name), {"keys": {sub-field: k}}
+    # for a struct composed of several keys, plus an optional "transform" (see metadata.TRANSFORMS)
+    metadata: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,19 @@ class SideConfig:
     review_rules: dict[str, Any] = field(default_factory=dict)
     own_entities: tuple[str, ...] = ()  # our own company names: never a counterparty alias (CoreLogic's own renames)
     field_set: str = ALL_FIELDS  # which subset of the config's fields this run extracts and writes
+    metadata_prompt: str | None = None  # prompts/<name>.txt: system prompt of the Job Aid metadata call
+    relationship_fields: tuple[str, ...] = ()  # the config's "relationship" field set
+
+    @property
+    def metadata_call(self) -> bool:
+        """Whether this run makes the Job Aid metadata call (the full field set only)."""
+        return self.field_set == ALL_FIELDS and bool(self.metadata_prompt)
+
+    def extraction_fields(self) -> list[FieldSpec]:
+        """Fields the extraction call asks for: the relationship fields when the metadata call fills the rest, else
+        every field of the run; never the fields taken from the classification."""
+        keep = set(self.relationship_fields) if self.metadata_call else None
+        return [f for f in self.fields if not f.from_classification and (keep is None or f.name in keep)]
 
     @property
     def doc_type_codes(self) -> list[str]:
@@ -85,14 +104,15 @@ def load_side(side: str, field_set: str = ALL_FIELDS, config_dir: Path | None = 
             struct_fields=tuple((s["name"], s["type"]) for s in f.get("struct_fields", [])),
             struct_field_descriptions=tuple((s["name"], s["description"]) for s in f.get("struct_fields", [])
                                             if s.get("description")),
+            metadata=f.get("metadata"),
         )
         for f in raw["fields"]
     )
     names = [f.name for f in fields]
     if len(names) != len(set(names)):
         raise ValueError(f"duplicate field names in {side} config")
+    sets = raw.get("field_sets", {})
     if field_set != ALL_FIELDS:
-        sets = raw.get("field_sets", {})
         if field_set not in sets:
             raise ValueError(f"unknown field set {field_set!r} for {side}; choose from: "
                              f"{', '.join([ALL_FIELDS, *sets])}")
@@ -110,4 +130,6 @@ def load_side(side: str, field_set: str = ALL_FIELDS, config_dir: Path | None = 
         review_rules=raw.get("review_rules", {}),
         own_entities=tuple(raw.get("own_entities", [])),
         field_set=field_set,
+        metadata_prompt=raw.get("metadata_prompt"),
+        relationship_fields=tuple(sets.get(RELATIONSHIP_FIELDS, ())),
     )

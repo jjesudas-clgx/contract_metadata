@@ -7,6 +7,7 @@ Relationships are not document columns. Three tables shared by both sides hold t
   clients                 the companies Cotality contracts with; every document, link and tree belongs to one
   document_relationships  the edges: one row per link (every citation, matched or not, and every parent link)
   document_hierarchy      the trees: one row per document with its parent, root, depth and root-first ancestor path
+  review_decisions        the reviewers' audit trail: one row per decision made in the UI's Human review page
 Contract trees are per client: a family has one client and documents of different clients are never linked.
 """
 from __future__ import annotations
@@ -17,6 +18,8 @@ from .config import SideConfig
 CLIENT_TABLE = "clients"
 RELATIONSHIP_TABLE = "document_relationships"
 HIERARCHY_TABLE = "document_hierarchy"
+REVIEW_TABLE = "review_decisions"
+REVIEW_DECISIONS = ["APPROVED", "REJECTED", "CORRECTED", "REEXTRACT_REQUESTED", "REOPENED"]
 EXECUTION_STATUSES = ["FULLY_EXECUTED", "PARTIALLY_SIGNED", "UNSIGNED", "UNKNOWN"]
 PROVENANCE_SOURCES = ["DOCUMENT", "INHERITED", "DEFAULT", "NOT_FOUND", "NOT_APPLICABLE", "CLASSIFICATION", "MANUAL"]
 
@@ -58,13 +61,16 @@ def _common_head(counterparty_source: str, party: str) -> list[dict]:
         col("page_count", "INT64", "Pages of the original file (a legacy .doc is converted to PDF first). A .docx counts "
             "as 1 page because Word files have no fixed pages. First-page runs (prompt_version '*-first-page-*') read "
             "only page 1."),
-        col("ocr_used", "BOOL", "True when one or more pages had no text layer and Gemini read the page images."),
+        col("ocr_used", "BOOL", "True when one or more pages had no text layer and Gemini read the page images (or a "
+            "Gemini transcription of them, for scans too large to attach)."),
         col("uploaded_at", "TIMESTAMP", "Last-modified time of the original file."),
         col("first_page_text", "STRING", "Text of page 1 (classification audit and version matching)."),
         col("document_text_uri", "STRING", "gs:// URI of the page-tagged text extracted by the cloud pipeline; NULL for "
             "local runs."),
         # 2. classification
-        col("document_type", "STRING", "Classification code from the config enum (e.g. MSA, SOW, AMENDMENT)."),
+        col("document_type", "STRING", "Classification code from the config enum (e.g. MSA, SOW, AMENDMENT). A reviewer's "
+            "correction has a field_provenance entry document_type with source MANUAL and is kept on relink and "
+            "re-extraction."),
         col("document_subtype", "STRING", "Finer free-text type from the classifier (e.g. Amended and Restated SOW)."),
         col("classification_confidence", "FLOAT64", "Classifier confidence (0-1). A low value adds a classification: "
             "review reason."),
@@ -73,9 +79,10 @@ def _common_head(counterparty_source: str, party: str) -> list[dict]:
         col("counterparty_key", "STRING", f"Normalised {counterparty_source}: lower case, without legal suffixes or d/b/a "
             "names (e.g. 'Guy Carpenter & Company, LLC' -> 'guy carpenter'). Used for clustering and relationship matching."),
         col("counterparty_aliases", "STRING", "Other names of the same counterparty, normalised like counterparty_key: "
-            "former, d/b/a and predecessor names stated on page 1 or in the counterparty name (e.g. 'united shore "
-            "financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC). "
-            "Recomputed by the linker; documents of renamed counterparties are matched through it.", "REPEATED"),
+            "former, d/b/a and predecessor names stated on page 1 or in the counterparty or legal entity name (e.g. "
+            "'united shore financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial "
+            "Services, LLC). Recomputed by the linker; documents of renamed counterparties are matched through it.",
+            "REPEATED"),
     ]
 
 
@@ -102,19 +109,20 @@ def _tail_cols() -> list[dict]:
         col("page", "INT64", "Page of the evidence (1-based)."),
         col("evidence_quote", "STRING", "Verbatim text from the source document that supports the value."),
         col("confidence", "FLOAT64", "Confidence in the value (0-1); copied from the source document when INHERITED."),
-        col("quote_verified", "BOOL", "Evidence quote found verbatim (whitespace/case-insensitive) in the text layer."),
+        col("quote_verified", "BOOL", "Evidence quote found in the text layer: verbatim ignoring whitespace/case/punctuation, "
+                                      "or its words in order with small gaps (table columns interleaved by the text layer)."),
     ]
     return [
-        col("field_provenance", "STRUCT", "One entry per Job Aid field, plus client_name: where the value came from and "
-            "the evidence.", "REPEATED", prov_fields),
+        col("field_provenance", "STRUCT", "One entry per Job Aid field, plus client_name (and document_type when a "
+            "reviewer corrected it): where the value came from and the evidence.", "REPEATED", prov_fields),
         col("extraction_confidence", "FLOAT64", "Mean confidence of the fields found in the document."),
         col("needs_review", "BOOL", "True when review_reasons is not empty or processing failed."),
         col("review_reasons", "STRING", "Why the row needs review, one entry per reason, each starting with "
             "classification:, client:, field:, missing:, link: or processing:.", "REPEATED"),
         col("pipeline_version", "STRING", "Version of the pipeline code that produced the row."),
         col("model_name", "STRING", "Gemini models used: <classification model>+<extraction model>."),
-        col("prompt_version", "STRING", "Version of the classification and extraction prompts, the pages read and the "
-            "field set, e.g. v2-first-page-relationship."),
+        col("prompt_version", "STRING", "Version of the classification, extraction and Job Aid metadata prompts, the "
+            "pages read and the field set, e.g. v3-first-page-all."),
         col("processing_status", "STRING", "SUCCESS | FAILED"),
         col("error_message", "STRING", "Why processing failed (processing_status = FAILED); NULL otherwise."),
         col("extracted_at", "TIMESTAMP", "When stage 1 classified and extracted the file."),
@@ -236,6 +244,37 @@ def client_columns() -> list[dict]:
     ]
 
 
+def review_decision_columns() -> list[dict]:
+    """review_decisions: one row per reviewer decision, for both sides; an append-only audit trail written by the UI's
+    Human review page. The corrections themselves are in the document and relationship tables as MANUAL values."""
+    change_fields = [
+        col("field_name", "STRING", "What changed: a Job Aid column, client_name, client_id, document_type, "
+            "parent_document_id or parent_relationship."),
+        col("old_value", "STRING", "Value before the change, as text (JSON for lists and structs); NULL when empty."),
+        col("new_value", "STRING", "Value after the change, as text (JSON for lists and structs); NULL when cleared, "
+            "'(automatic)' when the reviewer handed client_id or the parent back to the linker."),
+    ]
+    return [
+        col("decision_id", "STRING", "Primary key: UUIDv4 of the decision.", "REQUIRED"),
+        col("side", "STRING", "seller | vendor: the document table of the document.", "REQUIRED"),
+        col("document_id", "STRING", "The reviewed document (document_id in the side's document table).", "REQUIRED"),
+        col("client_id", "STRING", "The document's client after the decision (clients.client_id, copied in)."),
+        col("file_name", "STRING", "file_name of the document (copied in)."),
+        col("decision", "STRING", "APPROVED (the metadata is correct, after the corrections in changes) | REJECTED (not "
+            "usable as extracted; see comment) | CORRECTED (corrections saved, review not finished) | REEXTRACT_REQUESTED "
+            "(the file should be extracted again) | REOPENED (back to the review queue). The latest decision sets the "
+            "document's review status in the UI until the file is extracted again.", "REQUIRED"),
+        col("reviewer", "STRING", "Who decided: the signed-in user's email, else the account running the UI."),
+        col("comment", "STRING", "The reviewer's note; required for REJECTED."),
+        col("changes", "STRUCT", "Corrections saved with the decision, one entry per changed value. They are written to "
+            "the document tables as MANUAL values (field_provenance.source, client_match, link_method).", "REPEATED",
+            change_fields),
+        col("extracted_at", "TIMESTAMP", "extracted_at of the document when it was reviewed: the extraction the decision "
+            "is about."),
+        col("decided_at", "TIMESTAMP", "When the decision was recorded.", "REQUIRED"),
+    ]
+
+
 # ---------------------------------------------------------------- BigQuery API schemas
 def _api_schema(cols: list[dict]) -> list[dict]:
     def conv(c):
@@ -265,6 +304,10 @@ def client_json_schema() -> list[dict]:
     return _api_schema(client_columns())
 
 
+def review_decision_json_schema() -> list[dict]:
+    return _api_schema(review_decision_columns())
+
+
 # ---------------------------------------------------------------- LLM response schemas (Gemini format; llm.to_json_schema converts)
 def classification_response_schema(cfg: SideConfig) -> dict:
     return {
@@ -292,7 +335,7 @@ def _gemini_value(f) -> dict:
 
 
 def extraction_response_schema(cfg: SideConfig) -> dict:
-    extract_fields = [f for f in cfg.fields if not f.from_classification]
+    extract_fields = cfg.extraction_fields()
     field_props = {
         f.name: {
             "type": "OBJECT",

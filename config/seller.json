@@ -21,6 +21,7 @@
     "relationship": ["agreement_id", "agreement_name", "agreement_type", "account", "agreement_effective_date",
                      "fully_executed_date", "customer_legal_entity_name"]
   },
+  "metadata_prompt": "metadata_seller",
   "fields": [
     {"no": "1", "name": "agreement_id", "label": "Agreement ID / AR Number", "type": "string", "scope": "DOCUMENT", "inherit": false,
      "description": "Unique system-generated identifier or legacy reference number for the contract record.",
@@ -30,7 +31,7 @@
      "instructions": "Use the document title as printed on the first page."},
     {"no": "3", "name": "agreement_type", "label": "Agreement Type", "type": "string", "scope": "DOCUMENT", "inherit": false, "from_classification": true,
      "description": "Category of the document (Master Agreement, Amendment, SOW, NDA, ...).",
-     "instructions": "Filled from the classification step; do not extract."},
+     "instructions": "From the Job Aid metadata call ('Master Agreement', 'Statement of Work', 'Order Form', 'Schedule', 'Amendment', 'NDA', 'Addendum' or the document's own label); the classification label when it gives none. Not asked in the extraction call."},
     {"no": "4", "name": "account", "label": "Account", "type": "string", "scope": "DEAL", "inherit": true,
      "description": "Client/customer legal entity associated with the agreement.",
      "instructions": "Customer party from the preamble or signature block (never the Cotality/CoreLogic/EQECAT entity)."},
@@ -56,6 +57,7 @@
      "description": "Length of each automatic renewal (e.g. 12 months).",
      "instructions": "Normalise to '<n> months'."},
     {"no": "12", "name": "annual_fee_increase", "label": "Annual Fee Increase", "type": "struct", "scope": "DEAL", "inherit": true,
+     "metadata": {"transform": "percent_text"},
      "struct_fields": [
        {"name": "percent", "type": "number", "description": "Fixed yearly increase as a fraction (5% = 0.05). NULL when the increase is not a fixed percentage."},
        {"name": "description", "type": "string", "description": "The increase as written, e.g. CPI-linked or conditional wording."}],
@@ -146,8 +148,9 @@
      "description": "Lead time required to inform a party the contract will not renew.",
      "instructions": "e.g. '60 days prior to end of term'."},
     {"no": "38", "name": "offshore_notification", "label": "Offshore Notification", "type": "string", "scope": "DEAL", "inherit": true,
+     "metadata": {"transform": "yes_no"},
      "description": "Requirement to inform the client if work is performed outside the domestic country.",
-     "instructions": "Quote the requirement briefly; null if none."},
+     "instructions": "Yes if the client must be informed when work is performed outside the domestic country; null if the document is silent."},
     {"no": "39", "name": "offshore_restriction", "label": "Offshore Restriction", "type": "boolean", "scope": "DEAL", "inherit": true,
      "description": "Prohibitions against performing services or storing data internationally.",
      "instructions": "True if offshore work/data storage is prohibited or needs consent."},

@@ -3,9 +3,10 @@
 LocalResultStore:   stage-1 results, one JSON per document in <root>/<side>/{pending,loaded}/<document_id>.json. The
                     linker loads the pending results into BigQuery and moves them to loaded. <root>/<side>/state.json
                     records what the loaded results were linked with (the client registry digest).
-BigQueryTableStore: the per-side document table and the shared document_relationships, document_hierarchy and clients
-                    tables. Writes are one load into a _staging_* table + one MERGE per table per batch; the staging
-                    table is dropped right after, so only the real tables stay in the dataset.
+BigQueryTableStore: the per-side document table and the shared document_relationships, document_hierarchy, clients and
+                    review_decisions tables. Writes are one load into a _staging_* table + one MERGE per table per
+                    batch; the staging table is dropped right after, so only the real tables stay in the dataset.
+                    review_decisions is append-only (one load job per write).
 """
 from __future__ import annotations
 
@@ -21,9 +22,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from .config import SideConfig
-from .schema import (CLIENT_TABLE, HIERARCHY_TABLE, RELATIONSHIP_TABLE, bq_json_schema, client_columns,
+from .schema import (CLIENT_TABLE, HIERARCHY_TABLE, RELATIONSHIP_TABLE, REVIEW_TABLE, bq_json_schema, client_columns,
                      client_json_schema, hierarchy_columns, hierarchy_json_schema, relationship_columns,
-                     relationship_json_schema, table_columns)
+                     relationship_json_schema, review_decision_json_schema, table_columns)
 
 log = logging.getLogger(__name__)
 
@@ -117,27 +118,32 @@ class LocalResultStore:
 
 
 # ------------------------------------------------------------------ table stores
-def bigquery_client(project: str, location: str | None = None):
-    """BigQuery client with the first credentials that work: GOOGLE_OAUTH_ACCESS_TOKEN, Application Default
-    Credentials (gcloud auth application-default login), then the gcloud CLI user (gcloud auth print-access-token)."""
+def google_credentials():
+    """The first Google credentials that work: GOOGLE_OAUTH_ACCESS_TOKEN, Application Default Credentials
+    (gcloud auth application-default login), then the gcloud CLI user (gcloud auth print-access-token)."""
     import google.auth
     from google.auth.exceptions import GoogleAuthError
     from google.auth.transport.requests import Request
-    from google.cloud import bigquery
     from google.oauth2.credentials import Credentials
 
     token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
     if token:
-        creds = Credentials(token)
-    else:
-        try:
-            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-            creds.refresh(Request())
-        except GoogleAuthError as exc:
-            log.info("Application Default Credentials not usable (%s); using the gcloud CLI login",
-                     str(exc).splitlines()[0][:200])
-            creds = Credentials(_gcloud_token())
-    return bigquery.Client(project=project, credentials=creds, location=location)
+        return Credentials(token)
+    try:
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(Request())
+        return creds
+    except GoogleAuthError as exc:
+        log.info("Application Default Credentials not usable (%s); using the gcloud CLI login",
+                 str(exc).splitlines()[0][:200])
+        return Credentials(_gcloud_token())
+
+
+def bigquery_client(project: str, location: str | None = None):
+    """BigQuery client with google_credentials()."""
+    from google.cloud import bigquery
+
+    return bigquery.Client(project=project, credentials=google_credentials(), location=location)
 
 
 def _gcloud_token() -> str:
@@ -280,3 +286,27 @@ class BigQueryTableStore:
                              [c["name"] for c in client_columns()], "client_id", rows,
                              "\nWHEN NOT MATCHED BY SOURCE AND T.client_id IN UNNEST(@removed_ids) THEN DELETE",
                              [removed])
+
+    def _review_schema(self):
+        return [self.bigquery.SchemaField.from_api_repr(c) for c in review_decision_json_schema()]
+
+    def ensure_review_table(self) -> None:
+        """Create review_decisions when it does not exist (same definition as sql/tables.sql)."""
+        bq = self.bigquery
+        from google.cloud.bigquery.table import PrimaryKey, TableConstraints
+
+        table = bq.Table(self._ref(REVIEW_TABLE), schema=self._review_schema())
+        table.clustering_fields = ["side", "document_id"]
+        table.table_constraints = TableConstraints(primary_key=PrimaryKey(columns=["decision_id"]), foreign_keys=[])
+        table.description = ("Audit trail of the reviewers' decisions (approve, reject, correct, re-extract, reopen) for "
+                             "both sides. The latest decision per document sets its review status in the UI until the "
+                             "file is extracted again.")
+        self.client.create_table(table, exists_ok=True)
+
+    def append_decisions(self, rows) -> None:
+        """Append review decisions with one load job (no streaming buffer, so they can be read back at once)."""
+        if rows:
+            self.client.load_table_from_json(
+                [plain(r) for r in rows], self._ref(REVIEW_TABLE),
+                job_config=self.bigquery.LoadJobConfig(schema=self._review_schema(),
+                                                       write_disposition="WRITE_APPEND")).result()

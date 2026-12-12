@@ -1,4 +1,4 @@
-"""Runtime settings: the project's .env file plus environment variables, with defaults for the dev dataset.
+"""Runtime settings: the project's .env file plus environment variables, with defaults for the BigQuery dataset.
 
 Environment variables override the .env file. Key names are case-insensitive (LITELLM_API_KEY = litellm_api_key).
 Relative paths are resolved against the project root, so the pipeline runs from any working directory.
@@ -22,12 +22,15 @@ DEFAULTS = {
     "litellm_model": "gemini-3.8-flash-genaicenter-us",
     "litellm_reasoning_effort": "low",
     "litellm_budget_usd": "50",
-    "bq_project": "clgx-agfinanceag-app-dev-88a5",
+    "bq_project": "clgx-docintdisco-app-reg-79bd",
     "bq_dataset": "contract_metadata",
     "bq_location": "US",
     "seller_input_dir": "data/seller",
     "vendor_input_dir": "data/vendor",
     "output_dir": "output",
+    "contracts_bucket": "",
+    "assistant_model": "",
+    "assistant_budget_usd": "5",
 }
 
 
@@ -48,6 +51,9 @@ class Settings:
     bq_location: str
     input_dirs: dict[str, Path]
     output_dir: Path
+    contracts_bucket: str = ""
+    assistant_model: str = ""
+    assistant_budget_usd: float = 5.0
 
     @classmethod
     def load(cls, env_file: str | Path | None = DEFAULT_ENV_FILE) -> Settings:
@@ -67,6 +73,9 @@ class Settings:
             bq_location=values["bq_location"].strip(),
             input_dirs={"seller": _path(values["seller_input_dir"]), "vendor": _path(values["vendor_input_dir"])},
             output_dir=_path(values["output_dir"]),
+            contracts_bucket=values["contracts_bucket"].strip().rstrip("/"),
+            assistant_model=values["assistant_model"].strip() or values["litellm_model"].strip(),
+            assistant_budget_usd=float(values["assistant_budget_usd"]),
         )
 
     @property
@@ -82,5 +91,15 @@ class Settings:
         return self.output_dir / "logs"
 
     @property
+    def transcripts_dir(self) -> Path:
+        """Cached model transcriptions of scanned documents too large to attach to a call."""
+        return self.output_dir / "transcripts"
+
+    @property
     def ledger_path(self) -> Path:
         return self.output_dir / "litellm_spend.json"
+
+    @property
+    def assistant_ledger_path(self) -> Path:
+        """Spend of the UI's AI assistant, capped by assistant_budget_usd separately from the pipeline's budget."""
+        return self.output_dir / "assistant_spend.json"

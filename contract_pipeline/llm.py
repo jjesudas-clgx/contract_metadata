@@ -1,14 +1,17 @@
 """LLM access through the Cotality LiteLLM proxy (OpenAI-compatible /v1/chat/completions), with a hard spend cap.
 
-LiteLLMClient implements LLMClient (classify / extract). Prompts come from prompts.py and response schemas from
-schema.py (Gemini format, converted to JSON Schema for response_format). Scanned pages are sent as the PDF itself so
-the model reads the page images. BudgetLedger reserves the worst-case cost of every call before it is sent and settles
-it with the proxy's x-litellm-response-cost afterwards, so the cumulative spend (kept in a JSON file across runs)
-never exceeds the cap.
+LiteLLMClient implements LLMClient (classify / extract / extract_metadata). Prompts come from prompts.py and
+metadata.py, response schemas from schema.py (Gemini format, converted to JSON Schema for response_format). Scanned
+pages are sent as the PDF itself so the model reads the page images; a scanned document too large to attach even
+re-rendered (the gateway drops requests over ~8 MB) is first transcribed in chunks of pages, and the metadata call
+reads the transcription (cached in output/transcripts). BudgetLedger reserves the worst-case cost of every call
+before it is sent and settles it with the proxy's x-litellm-response-cost afterwards, so the cumulative spend (kept
+in a JSON file across runs) never exceeds the cap.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -17,6 +20,8 @@ import random
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
@@ -24,18 +29,27 @@ from typing import Protocol
 import requests
 
 from .config import SideConfig
+from .metadata import system_prompt, user_message
+from .normalize import to_int, to_str
 from .parse import PDFIUM, ParsedDocument
-from .prompts import classification_prompt, extraction_prompt
+from .prompts import classification_prompt, extraction_prompt, mask_sensitive, transcription_prompt
 from .schema import classification_response_schema, extraction_response_schema
 
 log = logging.getLogger(__name__)
 
 PRICE_IN, PRICE_OUT = 1.5e-6, 7.5e-6  # $/token from the proxy's /v1/model/info; used when the cost header is missing
 PDF_PAGE_TOKENS = 1500  # generous input-token estimate for one attached PDF page (image + text layer)
+METADATA_OUTPUT_TOKENS = 65536  # worst-case output (incl. thinking) of a metadata call, for the budget reservation
+METADATA_TIMEOUT = 900  # seconds: the metadata call reads whole documents (up to ~100 pages)
 RETRY_STATUS = (408, 429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 5
 # Model Armor blocks attachments it cannot scan (> 4 MiB); larger scanned PDFs are re-rendered to fit under this
 MAX_ATTACH_BYTES = 3 * 1024 * 1024
+TRANSCRIBE_VERSION = "t1"  # bump when prompts/transcription.txt or the page rendering changes (re-transcribes)
+TRANSCRIBE_PAGES = 12  # at most this many scanned pages per transcription call
+TRANSCRIBE_LONG_PX, TRANSCRIBE_QUALITY = 1600, 60  # page rendering for transcription (long side px, JPEG quality)
+TRANSCRIBE_OUTPUT_TOKENS = 32768
+TRANSCRIBE_WORKERS = 4  # transcription calls in parallel for one document
 
 
 class LLMClient(Protocol):
@@ -44,6 +58,8 @@ class LLMClient(Protocol):
     def classify(self, cfg: SideConfig, doc: ParsedDocument) -> dict: ...
 
     def extract(self, cfg: SideConfig, doc: ParsedDocument, document_type: str) -> dict: ...
+
+    def extract_metadata(self, cfg: SideConfig, doc: ParsedDocument) -> dict: ...
 
 
 class BudgetExceeded(RuntimeError):
@@ -111,6 +127,39 @@ def shrink_scanned_pdf(pdf_bytes: bytes, max_bytes: int = MAX_ATTACH_BYTES) -> b
     return data
 
 
+def scanned_page_chunks(pdf_bytes: bytes, pages: list[int], max_bytes: int = MAX_ATTACH_BYTES,
+                        max_pages: int = TRANSCRIBE_PAGES) -> list[tuple[list[int], bytes]]:
+    """[(page numbers, a PDF of those pages as grayscale JPEG images)] covering pages in order, each PDF at most
+    max_bytes (a single oversized page is a chunk of its own) and max_pages pages."""
+    import pypdfium2 as pdfium
+
+    def pdf_of(images: list[tuple]) -> bytes:
+        buf = io.BytesIO()
+        images[0][1].save(buf, "PDF", resolution=72 * images[0][2], quality=TRANSCRIBE_QUALITY, save_all=True,
+                          append_images=[im for _, im, _ in images[1:]])
+        return buf.getvalue()
+
+    chunks, cur, cur_bytes = [], [], 0
+    with PDFIUM:
+        src = pdfium.PdfDocument(pdf_bytes)
+        try:
+            for n in pages:
+                page = src[n - 1]
+                scale = min(TRANSCRIBE_LONG_PX / max(page.get_size()), 300 / 72)
+                item = (n, page.render(scale=scale, grayscale=True).to_pil().convert("L"), scale)
+                size = len(pdf_of([item]))
+                if cur and (cur_bytes + size > max_bytes or len(cur) == max_pages):
+                    chunks.append(([p for p, _, _ in cur], pdf_of(cur)))
+                    cur, cur_bytes = [], 0
+                cur.append(item)
+                cur_bytes += size
+        finally:
+            src.close()
+    if cur:
+        chunks.append(([p for p, _, _ in cur], pdf_of(cur)))
+    return chunks
+
+
 def to_json_schema(s: dict) -> dict:
     """Gemini response_schema (upper-case types, nullable) -> JSON Schema (lower-case types, anyOf null)."""
     out = {}
@@ -127,10 +176,12 @@ def to_json_schema(s: dict) -> dict:
 
 
 class LiteLLMClient:
-    """LLMClient over the LiteLLM proxy: one classification call and one extraction call per document."""
+    """LLMClient over the LiteLLM proxy: a classification call and an extraction call per document, plus the Job Aid
+    metadata call when the run extracts every field. transcript_dir caches transcriptions of scanned documents too
+    large to attach (None: no cache)."""
 
     def __init__(self, api_base: str, api_key: str, ledger: BudgetLedger, *, model: str,
-                 reasoning_effort: str | None = "low", timeout: int = 240):
+                 reasoning_effort: str | None = "low", timeout: int = 240, transcript_dir: str | Path | None = None):
         self.api_base = api_base.rstrip("/")
         self.url = self.api_base + "/v1/chat/completions"
         self.model = model
@@ -138,6 +189,7 @@ class LiteLLMClient:
         self.ledger = ledger
         self.reasoning_effort = reasoning_effort
         self.timeout = timeout
+        self.transcript_dir = Path(transcript_dir) if transcript_dir else None
         self._key = api_key
         self._local = threading.local()
 
@@ -149,12 +201,86 @@ class LiteLLMClient:
         return s
 
     def classify(self, cfg: SideConfig, doc: ParsedDocument) -> dict:
-        return self._call("classification", classification_prompt(cfg, doc), classification_response_schema(cfg),
-                          doc, 4096)
+        return self._call("classification", classification_prompt(cfg, doc), doc,
+                          self._schema_format("classification", classification_response_schema(cfg)), 4096,
+                          params=self._reasoning(max_tokens=4096))
 
     def extract(self, cfg: SideConfig, doc: ParsedDocument, document_type: str) -> dict:
-        return self._call("extraction", extraction_prompt(cfg, doc, document_type), extraction_response_schema(cfg),
-                          doc, 8192)
+        return self._call("extraction", extraction_prompt(cfg, doc, document_type), doc,
+                          self._schema_format("extraction", extraction_response_schema(cfg)), 8192,
+                          params=self._reasoning(max_tokens=8192))
+
+    def extract_metadata(self, cfg: SideConfig, doc: ParsedDocument) -> dict:
+        """The Job Aid metadata call, sent as the contract team's extraction sends it: their system prompt, the
+        document and an answer template, temperature 0, a JSON-object answer and the model's default reasoning."""
+        doc = self._readable(doc)
+        return self._call("metadata", user_message(cfg, doc), doc, {"type": "json_object"}, METADATA_OUTPUT_TOKENS,
+                          system=system_prompt(cfg.metadata_prompt), params={"temperature": 0},
+                          timeout=max(self.timeout, METADATA_TIMEOUT))
+
+    def _readable(self, doc: ParsedDocument) -> ParsedDocument:
+        """doc with its scanned pages in a form one request can carry: the PDF (re-rendered smaller if needed) when
+        it fits MAX_ATTACH_BYTES, otherwise transcribed to text."""
+        if not (doc.ocr_needed and doc.pdf_bytes):
+            return doc
+        if len(doc.pdf_bytes) > MAX_ATTACH_BYTES:
+            pdf = shrink_scanned_pdf(doc.pdf_bytes)
+            if len(pdf) > MAX_ATTACH_BYTES:
+                return self._transcribe(doc)
+            doc = replace(doc, pdf_bytes=pdf)
+        return doc
+
+    def _transcribe(self, doc: ParsedDocument) -> ParsedDocument:
+        """doc with its scanned pages' text transcribed by the model, a chunk of pages per call (cached by file)."""
+        path = None
+        texts: dict[int, str] = {}
+        if self.transcript_dir:
+            path = self.transcript_dir / f"{hashlib.sha256(doc.pdf_bytes).hexdigest()}.json"
+            cached = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if cached.get("version") == TRANSCRIBE_VERSION and cached.get("model") == self.model:
+                texts = {int(p): t for p, t in cached.get("pages", {}).items()}
+        todo = [p for p in doc.sparse_pages if p not in texts]
+        if todo:
+            chunks = scanned_page_chunks(doc.pdf_bytes, todo)
+            log.info("transcribing %s: %d scanned pages in %d calls", doc.file_name, len(todo), len(chunks))
+            try:
+                with ThreadPoolExecutor(min(TRANSCRIBE_WORKERS, len(chunks))) as pool:
+                    for got in pool.map(lambda c: self._transcribe_chunk(doc.file_name, *c), chunks):
+                        texts.update(got)
+            finally:  # keep the chunks that succeeded
+                if path and texts:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps({"file_name": doc.file_name, "model": self.model,
+                                                "version": TRANSCRIBE_VERSION,
+                                                "pages": {str(p): t for p, t in sorted(texts.items())}},
+                                               ensure_ascii=False, indent=1), encoding="utf-8")
+        page_texts = list(doc.page_texts)
+        for p in doc.sparse_pages:
+            page_texts[p - 1] = texts.get(p, "")
+        return replace(doc, page_texts=page_texts, sparse_pages=[], pdf_bytes=None,
+                       transcribed_pages=list(doc.sparse_pages))
+
+    def _transcribe_chunk(self, file_name: str, pages: list[int], pdf: bytes) -> dict[int, str]:
+        chunk = ParsedDocument(file_name=file_name, file_type="pdf", size_bytes=len(pdf), page_texts=[""] * len(pages),
+                               sparse_pages=list(range(1, len(pages) + 1)), pdf_bytes=pdf)
+        answer = self._call("transcription", transcription_prompt(file_name, pages), chunk, {"type": "json_object"},
+                            TRANSCRIBE_OUTPUT_TOKENS,
+                            params=self._reasoning(max_tokens=TRANSCRIBE_OUTPUT_TOKENS, temperature=0))
+        items = [i for i in answer.get("pages") or [] if isinstance(i, dict)]
+        by_number = {to_int(i.get("page")): to_str(i.get("text")) or "" for i in items}
+        if not set(pages) <= set(by_number) and len(items) == len(pages):  # numbered 1..n instead: go by order
+            by_number = {p: to_str(i.get("text")) or "" for p, i in zip(pages, items)}
+        missing = [p for p in pages if p not in by_number]
+        if missing:
+            log.warning("transcription %s: no text returned for pages %s", file_name, missing)
+        return {p: by_number[p] for p in pages if p in by_number}
+
+    @staticmethod
+    def _schema_format(name: str, schema: dict) -> dict:
+        return {"type": "json_schema", "json_schema": {"name": name, "schema": to_json_schema(schema)}}
+
+    def _reasoning(self, **params) -> dict:
+        return {**params, "reasoning_effort": self.reasoning_effort} if self.reasoning_effort else params
 
     def key_info(self) -> dict:
         """Spend and budget of the (shared) proxy key, for the run log. Only non-secret fields; {} if unavailable."""
@@ -167,7 +293,10 @@ class LiteLLMClient:
             return {}
         return {k: info.get(k) for k in ("key_alias", "spend", "max_budget", "budget_duration", "budget_reset_at")}
 
-    def _call(self, kind: str, prompt: str, schema: dict, doc: ParsedDocument, max_tokens: int) -> dict:
+    def _call(self, kind: str, prompt: str, doc: ParsedDocument, response_format: dict, max_tokens: int, *,
+              system: str | None = None, params: dict | None = None, timeout: int | None = None) -> dict:
+        """One chat completion. max_tokens is the worst-case output for the budget reservation; params (e.g.
+        max_tokens, reasoning_effort, temperature) go into the request body as given."""
         content = []
         attach = bool(doc.ocr_needed and doc.pdf_bytes)
         pdf = doc.pdf_bytes if attach else None
@@ -178,12 +307,11 @@ class LiteLLMClient:
             content.append({"type": "file", "file": {
                 "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode("ascii")}})
         content.append({"type": "text", "text": prompt})
-        body = {"model": self.model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens,
-                "response_format": {"type": "json_schema", "json_schema": {"name": kind, "schema": to_json_schema(schema)}}}
-        if self.reasoning_effort:
-            body["reasoning_effort"] = self.reasoning_effort
-        est_tokens_in = len(prompt) / 2.5 + (doc.page_count * PDF_PAGE_TOKENS if attach else 0)
+        messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": content}]
+        body = {"model": self.model, "messages": messages, "response_format": response_format, **(params or {})}
+        est_tokens_in = (len(prompt) + len(system or "")) / 2.5 + (doc.page_count * PDF_PAGE_TOKENS if attach else 0)
         estimate = est_tokens_in * PRICE_IN + max_tokens * PRICE_OUT
+        masked = False
         for attempt in range(1, MAX_ATTEMPTS + 1):
             self.ledger.reserve(estimate)
             rec = {"at": datetime.now(timezone.utc).isoformat(), "file_name": doc.file_name, "call": kind,
@@ -192,7 +320,7 @@ class LiteLLMClient:
                 rec.update(attach_bytes=len(pdf), attach_shrunk=shrunk)
             t0 = time.time()
             try:
-                resp = self._session().post(self.url, json=body, timeout=self.timeout)
+                resp = self._session().post(self.url, json=body, timeout=timeout or self.timeout)
             except requests.RequestException as exc:
                 # the proxy may still have run the request: count the worst case
                 self.ledger.settle(estimate, estimate, {**rec, "error": type(exc).__name__, "cost_source": "estimate"})
@@ -216,6 +344,16 @@ class LiteLLMClient:
                        key_spend=resp.headers.get("x-litellm-key-spend"))
             if resp.status_code != 200 or not isinstance(data, dict):
                 self.ledger.settle(estimate, cost, {**rec, "error": (resp.text or "")[:300]})
+                flagged = _armor_info_types(data) if resp.status_code == 400 and not masked else []
+                if flagged and attempt < MAX_ATTEMPTS:
+                    masked = True
+                    safe = mask_sensitive(prompt, flagged)
+                    if safe != prompt:  # resend once with the numbers Model Armor took for personal data masked
+                        log.warning("%s %s: Model Armor flagged %s, resending with those numbers masked", kind,
+                                    doc.file_name, ", ".join(flagged))
+                        prompt = safe
+                        content[-1] = {"type": "text", "text": prompt}
+                        continue
                 if resp.status_code in RETRY_STATUS and attempt < MAX_ATTEMPTS:
                     log.warning("%s %s: HTTP %s, retrying (%d/%d)", kind, doc.file_name, resp.status_code, attempt,
                                 MAX_ATTEMPTS)
@@ -235,6 +373,30 @@ class LiteLLMClient:
             self.ledger.settle(estimate, cost, rec)
             return parsed
         raise RuntimeError("unreachable")
+
+
+def _armor_info_types(data) -> list[str]:
+    """The info types (e.g. CREDIT_CARD_NUMBER) that the gateway's Model Armor sensitive-data filter found in a
+    refused request; [] for any other error."""
+    try:
+        sdp = data["error"]["provider_specific_fields"]["model_armor_response"]["sanitizationResult"][
+            "filterResults"]["sdp"]
+    except (KeyError, TypeError):
+        return []
+    found: list[str] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("infoType"), str) and o["infoType"] not in found:
+                found.append(o["infoType"])
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(sdp)
+    return found
 
 
 def _cost(resp: requests.Response, usage: dict) -> tuple[float, str]:

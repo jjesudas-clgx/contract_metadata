@@ -16,11 +16,12 @@ import json
 import logging
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import date
 
 from .clients import AUTHORITATIVE, ClientRegistry
 from .config import PARENT_RELATIONSHIPS, SideConfig
-from .extractor import aliases_of, counterparty_name, empty_value, utcnow
+from .extractor import add_own_identifiers, aliases_of, counterparty_name, empty_value, utcnow
 from .normalize import (coerce, counterparty_base, counterparty_key, is_empty, jaccard, shingles, title_ordinals,
                         title_tokens)
 from .schema import table_columns
@@ -49,8 +50,9 @@ _CITATION_KEYS = ("relationship", "referenced_document_type", "referenced_title"
 def party_groups(rows, registry: ClientRegistry | None = None) -> dict[str, str]:
     """{counterparty key or alias: canonical name}. Names joined by any document's counterparty_aliases are one party
     (e.g. 'ntt data services' and 'dell marketing l p'), and so are the names of one registered client (e.g. 'uwm'
-    and 'united shore financial services'); names of two different registered clients are never joined. The
-    canonical name is the smallest of the group."""
+    and 'united shore financial services') and a name and a longer form of it (e.g. 'convergint' and 'convergint
+    technologies'); names of two different registered clients are never joined. The canonical name is the smallest
+    of the group."""
     rows = list(rows)
     parent: dict[str, str] = {}
     client: dict[str, str] = {}  # root -> the registered client of its names
@@ -77,6 +79,10 @@ def party_groups(rows, registry: ClientRegistry | None = None) -> dict[str, str]
     for key, alias in sorted({(r["counterparty_key"], a) for r in rows if r.get("counterparty_key")
                               for a in r.get("counterparty_aliases") or []}):
         union(alias, key)
+    for a in names:  # the shorter name must keep the whole base: 'first' never joins 'first american title'
+        for b in names:
+            if b.startswith(a + " ") and f"{a} ".startswith(counterparty_base(b) + " "):
+                union(a, b)
     groups = defaultdict(list)
     for k in list(parent):
         if not k.startswith("client:"):
@@ -343,7 +349,11 @@ def _manual_parents(cfg: SideConfig, rows: dict[str, dict], links) -> dict[str, 
     return out
 
 
-def _proposals(r: dict, refs: list[dict], found: list[tuple], versions: dict, latest: list[dict]) -> list[dict]:
+def _proposals(r: dict, refs: list[dict], found: list[tuple], versions: dict, latest: list[dict],
+               copies=()) -> list[dict]:
+    """Candidate parents, best first: the document's own matched citations, its DocuSign envelope, then the matched
+    citations of its earlier copies (copies: (row, citations, matches) of each; the latest copy may cite its parent
+    less precisely than another copy, e.g. "the Agreement dated ..." without its title)."""
     rid = r["document_id"]
     if rid in versions:
         target, sim = versions[rid]
@@ -368,7 +378,14 @@ def _proposals(r: dict, refs: list[dict], found: list[tuple], versions: dict, la
         if len(hits) == 1:
             props.append(dict(parent=hits[0]["document_id"], relationship=rel, confidence=conf, method="ENVELOPE",
                               ambiguous=False, reason="signed in the same DocuSign envelope as the parent agreement"))
-    return props
+    borrowed = [dict(parent=mid, relationship=ref["relationship"], confidence=conf, method="REFERENCE_MATCH",
+                     ambiguous=status == "AMBIGUOUS",
+                     reason=f"its copy {(c.get('file_name') or '').split('/')[-1]} cites {_describe(ref)} "
+                            f"({', '.join(why)})")
+                for c, crefs, cfound in copies for ref, (status, mid, conf, _, why) in zip(crefs, cfound)
+                if status in ("MATCHED", "AMBIGUOUS") and ref["relationship"] in PARENT_RELATIONSHIPS and mid != rid]
+    borrowed.sort(key=lambda p: (PARENT_RELATIONSHIPS.index(p["relationship"]), -p["confidence"]))
+    return props + borrowed
 
 
 def _creates_cycle(child: str, parent: str, parent_of: dict[str, str]) -> bool:
@@ -524,8 +541,11 @@ def link_group(cfg: SideConfig, rows: dict[str, dict], stored_links=(), registry
     for rid, pid in parent_of.items():
         if pid in rows:
             families.union(rid, pid)
+    copies = defaultdict(list)  # latest copy -> (row, citations, matches) of each earlier copy
+    for rid, (target, _) in sorted(versions.items()):
+        copies[target].append((rows[rid], cites[rid], matches.get(rid) or []))
     proposals = {rid: p for rid, r in rows.items() if _ok(r) and rid not in manual
-                 and (p := _proposals(r, cites[rid], matches[rid], versions, latest))}
+                 and (p := _proposals(r, cites[rid], matches[rid], versions, latest, copies.get(rid, ())))}
     order = sorted(proposals, key=lambda k: (proposals[k][0]["relationship"] != "VERSION_OF", -proposals[k][0]["confidence"], k))
     accepted, rejected = {}, {}
     for rid in order:
@@ -668,10 +688,10 @@ def _relationship_rows(cfg: SideConfig, rows: dict[str, dict], cites: dict, matc
 # ------------------------------------------------------------------ driver
 def _keep_manual_values(cfg: SideConfig, old: dict, new: dict) -> None:
     """Reviewer corrections survive re-extraction of the same file, like MANUAL parent links: values whose provenance
-    source is MANUAL (Job Aid fields and client_name) and a MANUAL client."""
+    source is MANUAL (Job Aid fields, client_name and document_type) and a MANUAL client."""
     if old.get("client_match") == "MANUAL":
         new["client_id"], new["client_match"] = old.get("client_id"), "MANUAL"
-    names = {f.name for f in cfg.fields} | {"client_name"}
+    names = {f.name for f in cfg.fields} | {"client_name", "document_type"}
     manual = {n: p for n, p in _prov_map(old).items() if p.get("source") == "MANUAL" and n in names}
     if not manual:
         return
@@ -679,9 +699,16 @@ def _keep_manual_values(cfg: SideConfig, old: dict, new: dict) -> None:
         new[name] = copy.deepcopy(old.get(name))
     if "client_name" in manual:
         new["client_name_source"] = old.get("client_name_source")
-    new["field_provenance"] = [copy.deepcopy(manual.get(p["field_name"], p)) for p in new.get("field_provenance") or []]
-    new["review_reasons"] = [x for x in new.get("review_reasons") or []  # stage-1 doubts about a corrected field
-                             if not (x.startswith("field:") and any(re.search(rf"\b{n}\b", x) for n in manual))]
+    if "document_type" in manual:
+        new["document_subtype"] = old.get("document_subtype")
+    if manual.keys() & {"agreement_id", "template_id"}:
+        add_own_identifiers(new)
+    prov = [copy.deepcopy(manual.get(p["field_name"], p)) for p in new.get("field_provenance") or []]
+    prov += [copy.deepcopy(p) for n, p in manual.items() if n not in {x["field_name"] for x in prov}]
+    new["field_provenance"] = prov
+    new["review_reasons"] = [x for x in new.get("review_reasons") or []  # stage-1 doubts about a corrected value
+                             if not (x.startswith("field:") and any(re.search(rf"\b{n}\b", x) for n in manual))
+                             and not (x.startswith("classification:") and "document_type" in manual)]
 
 
 def _scope(cfg: SideConfig, r: dict, registry: ClientRegistry) -> tuple[set[str], set[str]]:
@@ -734,6 +761,83 @@ def load_group(cfg: SideConfig, table, seeds: list[dict], registry: ClientRegist
     return rows, list(links.values())
 
 
+def _write_group(cfg: SideConfig, table, rows: dict[str, dict], links_in: list[dict], stored_links: list[dict],
+                 before: dict[str, str | None], force=(), registry: ClientRegistry | None = None,
+                 now: str | None = None) -> dict:
+    """Link the group (rows, links_in: the links link_group starts from), then MERGE what changed: rows whose
+    fingerprint differs from `before` or that are in `force`, links that differ from stored_links (stored links the
+    group no longer has are deleted) and changed hierarchy rows. Returns counts and the ids of the written rows."""
+    columns = [c["name"] for c in table_columns(cfg)]
+    links, tree = link_group(cfg, rows, links_in, registry)
+    ts = now or utcnow()
+    changed = [r for k, r in rows.items() if k in force or fingerprint(r, columns=columns) != before.get(k)]
+    for r in changed:
+        r["row_updated_at"] = ts
+    # links and trees change without their document changing (e.g. a cited agreement or a parent arrives), so
+    # diff them separately and write only what changed
+    stored = {e["relationship_id"]: e for e in stored_links}
+    changed_links = [e for e in links if fingerprint(e, _LINK_VOLATILE) != fingerprint(stored.get(e["relationship_id"]), _LINK_VOLATILE)]
+    for e in changed_links:
+        e["linked_at"] = ts
+    removed = sorted(set(stored) - {e["relationship_id"] for e in links})
+    stored_tree = {h["document_id"]: h for h in table.fetch_hierarchy(cfg, sorted(rows))}
+    changed_tree = [h for h in tree if fingerprint(h, _TREE_VOLATILE) != fingerprint(stored_tree.get(h["document_id"]), _TREE_VOLATILE)]
+    for h in changed_tree:
+        h["updated_at"] = ts
+    table.upsert(cfg, changed)
+    table.write_relationships(cfg, changed_links, removed)
+    table.write_hierarchy(cfg, changed_tree)
+    return {"written": len(changed), "relationships_written": len(changed_links), "relationships_deleted": len(removed),
+            "hierarchy_written": len(changed_tree), "written_ids": sorted(r["document_id"] for r in changed)}
+
+
+def _is_manual_parent(e: dict) -> bool:
+    return e.get("link_method") == "MANUAL" and e.get("citation_index") is None
+
+
+def relink(cfg: SideConfig, table, document_ids, *, registry: ClientRegistry | None = None,
+           edit: Callable[[dict[str, dict]], None] | None = None, manual_links: dict[str, dict | None] | None = None,
+           now: str | None = None) -> dict:
+    """Apply a reviewer's correction to stored documents, relink their groups and MERGE what changed (the UI's Human
+    review page). Hold the side's LocalResultStore lock: the link step writes through the same staging tables.
+
+    edit(rows): changes the rows of document_ids in place (rows maps document_id -> stored row), e.g. MANUAL values.
+        It runs on a copy first, so the group also covers a client or counterparty the correction introduces.
+    manual_links: document_id -> the reviewer's parent link (relationship, to_document_id (None = "no parent"),
+        link_confidence, link_reason), stored as '<side>:<document_id>:parent' with link_method MANUAL; or None to drop
+        the reviewer's link so the linker chooses the parent again.
+    Returns the counts of written rows, the ids of the written document rows and clients_changed (a client_id,
+    client_match or client_name changed: run pipeline.sync_clients)."""
+    registry = registry or ClientRegistry()
+    manual_links = manual_links or {}
+    targets = set(document_ids) | set(manual_links)
+    parents = {e["to_document_id"] for e in manual_links.values() if e and e.get("to_document_id")}
+    stored = {r["document_id"]: r for r in table.fetch_related(cfg, [], [], sorted(targets | parents))}
+    missing = (targets | parents) - set(stored)
+    if missing:
+        raise ValueError(f"{cfg.side}: not in {cfg.table}: {', '.join(sorted(missing))}")
+    seeds = list(stored.values())
+    if edit:
+        preview = copy.deepcopy({k: stored[k] for k in targets})
+        edit(preview)
+        seeds += list(preview.values())
+    rows, stored_links = load_group(cfg, table, seeds, registry)
+    columns = [c["name"] for c in table_columns(cfg)]
+    before = {k: fingerprint(v, columns=columns) for k, v in rows.items()}
+    clients_before = {k: (v.get("client_id"), v.get("client_match"), v.get("client_name")) for k, v in rows.items()}
+    if edit:
+        edit(rows)
+    links_in = [e for e in stored_links if not (_is_manual_parent(e) and e.get("from_document_id") in manual_links)]
+    links_in += [{**e, "relationship_id": f"{cfg.side}:{doc_id}:parent", "side": cfg.side, "from_document_id": doc_id,
+                  "link_method": "MANUAL", "citation_index": None}
+                 for doc_id, e in manual_links.items() if e]
+    stats = _write_group(cfg, table, rows, links_in, stored_links, before, registry=registry, now=now)
+    stats["clients_changed"] = any(clients_before[k] != (r.get("client_id"), r.get("client_match"), r.get("client_name"))
+                                   for k, r in rows.items())
+    log.info("relink %s %s: %s", cfg.side, ", ".join(sorted(targets)), stats)
+    return stats
+
+
 def run_linker(cfg: SideConfig, results, table, *, registry: ClientRegistry | None = None, now: str | None = None,
                batch_size: int = 1000) -> dict:
     """Load pending stage-1 results, relink their groups, MERGE changed document, relationship and hierarchy rows,
@@ -759,33 +863,14 @@ def run_linker(cfg: SideConfig, results, table, *, registry: ClientRegistry | No
                 continue
             _keep_manual_values(cfg, old, new)
         rows = {**existing, **new_rows}
-        links, tree = link_group(cfg, rows, stored_links, registry)
-        ts = now or utcnow()
-        changed = [r for k, r in rows.items() if k in new_rows or fingerprint(r, columns=columns) != before.get(k)]
-        for r in changed:
-            r["row_updated_at"] = ts
-        # links and trees change without their document changing (e.g. a cited agreement or a parent arrives), so
-        # diff them separately and write only what changed
-        stored = {e["relationship_id"]: e for e in stored_links}
-        changed_links = [e for e in links if fingerprint(e, _LINK_VOLATILE) != fingerprint(stored.get(e["relationship_id"]), _LINK_VOLATILE)]
-        for e in changed_links:
-            e["linked_at"] = ts
-        removed = sorted(set(stored) - {e["relationship_id"] for e in links})
-        stored_tree = {h["document_id"]: h for h in table.fetch_hierarchy(cfg, sorted(rows))}
-        changed_tree = [h for h in tree if fingerprint(h, _TREE_VOLATILE) != fingerprint(stored_tree.get(h["document_id"]), _TREE_VOLATILE)]
-        for h in changed_tree:
-            h["updated_at"] = ts
-        table.upsert(cfg, changed)
-        table.write_relationships(cfg, changed_links, removed)
-        table.write_hierarchy(cfg, changed_tree)
+        done = _write_group(cfg, table, rows, stored_links, stored_links, before, set(new_rows), registry, now)
         results.mark_loaded(cfg.side, [h for h, _ in pending])
         stats["pending"] += len(pending)
-        stats["written"] += len(changed)
-        stats["relationships_written"] += len(changed_links)
-        stats["relationships_deleted"] += len(removed)
-        stats["hierarchy_written"] += len(changed_tree)
+        for k in ("written", "relationships_written", "relationships_deleted", "hierarchy_written"):
+            stats[k] += done[k]
         log.info("linker %s: %d pending, %d rows written, %d relationships written, %d deleted, %d hierarchy rows written",
-                 cfg.side, len(pending), len(changed), len(changed_links), len(removed), len(changed_tree))
+                 cfg.side, len(pending), done["written"], done["relationships_written"], done["relationships_deleted"],
+                 done["hierarchy_written"])
         if len(pending) < batch_size:
             break
     return stats

@@ -1,5 +1,5 @@
--- Contract metadata: one document table per side + shared clients, document_relationships and document_hierarchy
--- tables. Every document, relationship and contract tree belongs to one client.
+-- Contract metadata: one document table per side + shared clients, document_relationships, document_hierarchy and
+-- review_decisions tables. Every document, relationship and contract tree belongs to one client.
 -- Columns from config/*.json; descriptions as in contract_pipeline/schema.py. Run once per dataset:
 --   bq query --use_legacy_sql=false --project_id=<project> < sql/tables.sql
 -- then sql/graph.sql. A table created earlier keeps its columns: change it with ALTER TABLE.
@@ -33,17 +33,17 @@ CREATE TABLE IF NOT EXISTS `contract_metadata.sell_side_contract_metadata` (
   file_type STRING OPTIONS(description="pdf | docx | doc"),
   file_size_bytes INT64 OPTIONS(description="Size of the uploaded file in bytes."),
   page_count INT64 OPTIONS(description="Pages of the original file (a legacy .doc is converted to PDF first). A .docx counts as 1 page because Word files have no fixed pages. First-page runs (prompt_version '*-first-page-*') read only page 1."),
-  ocr_used BOOL OPTIONS(description="True when one or more pages had no text layer and Gemini read the page images."),
+  ocr_used BOOL OPTIONS(description="True when one or more pages had no text layer and Gemini read the page images (or a Gemini transcription of them, for scans too large to attach)."),
   uploaded_at TIMESTAMP OPTIONS(description="Last-modified time of the original file."),
   first_page_text STRING OPTIONS(description="Text of page 1 (classification audit and version matching)."),
   document_text_uri STRING OPTIONS(description="gs:// URI of the page-tagged text extracted by the cloud pipeline; NULL for local runs."),
-  document_type STRING OPTIONS(description="Classification code from the config enum (e.g. MSA, SOW, AMENDMENT)."),
+  document_type STRING OPTIONS(description="Classification code from the config enum (e.g. MSA, SOW, AMENDMENT). A reviewer's correction has a field_provenance entry document_type with source MANUAL and is kept on relink and re-extraction."),
   document_subtype STRING OPTIONS(description="Finer free-text type from the classifier (e.g. Amended and Restated SOW)."),
   classification_confidence FLOAT64 OPTIONS(description="Classifier confidence (0-1). A low value adds a classification: review reason."),
   classification_reason STRING OPTIONS(description="The classifier's short explanation of document_type."),
   execution_status STRING OPTIONS(description="FULLY_EXECUTED | PARTIALLY_SIGNED | UNSIGNED | UNKNOWN"),
   counterparty_key STRING OPTIONS(description="Normalised account (or customer_legal_entity_name when empty): lower case, without legal suffixes or d/b/a names (e.g. 'Guy Carpenter & Company, LLC' -> 'guy carpenter'). Used for clustering and relationship matching."),
-  counterparty_aliases ARRAY<STRING> OPTIONS(description="Other names of the same counterparty, normalised like counterparty_key: former, d/b/a and predecessor names stated on page 1 or in the counterparty name (e.g. 'united shore financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC). Recomputed by the linker; documents of renamed counterparties are matched through it."),
+  counterparty_aliases ARRAY<STRING> OPTIONS(description="Other names of the same counterparty, normalised like counterparty_key: former, d/b/a and predecessor names stated on page 1 or in the counterparty or legal entity name (e.g. 'united shore financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC). Recomputed by the linker; documents of renamed counterparties are matched through it."),
   agreement_id STRING OPTIONS(description="Job Aid #1 Agreement ID / AR Number [DOCUMENT]. Unique system-generated identifier or legacy reference number for the contract record."),
   agreement_name STRING OPTIONS(description="Job Aid #2 Agreement Name [DOCUMENT]. Descriptive title used to identify the specific contract or deal."),
   agreement_type STRING OPTIONS(description="Job Aid #3 Agreement Type [DOCUMENT]. Category of the document (Master Agreement, Amendment, SOW, NDA, ...)."),
@@ -87,13 +87,13 @@ CREATE TABLE IF NOT EXISTS `contract_metadata.sell_side_contract_metadata` (
   customer_legal_entity_name STRING OPTIONS(description="Job Aid #41 Customer Legal Entity Name [DEAL, inherits from parent]. Client's legal name."),
   price_increase_frequency STRING OPTIONS(description="Job Aid #42 Price Increase Frequency [DEAL, inherits from parent]. How often a price uplift is applied."),
   identifiers STRUCT<agreement_numbers ARRAY<STRING> OPTIONS(description="Agreement, Salesforce AR and legacy license numbers from the file name and text (e.g. 00137796.0, 10341.01), plus agreement_id on the sell side."), docusign_envelope_ids ARRAY<STRING> OPTIONS(description="DocuSign envelope ids (upper case)."), template_ids ARRAY<STRING> OPTIONS(description="Conga template ids (CLv...), plus template_id on the sell side. Not used for linking: templates are shared across customers."), other_ids ARRAY<STRING> OPTIONS(description="Other reference numbers, e.g. ServiceNow SR numbers and Adobe Sign document refs.")> OPTIONS(description="Identifiers found in the document (AR numbers, DocuSign envelopes, Conga templates). The linker matches citations and envelopes on them."),
-  field_provenance ARRAY<STRUCT<field_name STRING OPTIONS(description="The Job Aid column this entry describes."), source STRING OPTIONS(description="DOCUMENT | INHERITED | DEFAULT | NOT_FOUND | NOT_APPLICABLE | CLASSIFICATION | MANUAL (MANUAL = reviewer correction; kept on relink and re-extraction)"), source_document_id STRING OPTIONS(description="Document the value came from (differs from document_id when INHERITED)."), page INT64 OPTIONS(description="Page of the evidence (1-based)."), evidence_quote STRING OPTIONS(description="Verbatim text from the source document that supports the value."), confidence FLOAT64 OPTIONS(description="Confidence in the value (0-1); copied from the source document when INHERITED."), quote_verified BOOL OPTIONS(description="Evidence quote found verbatim (whitespace/case-insensitive) in the text layer.")>> OPTIONS(description="One entry per Job Aid field, plus client_name: where the value came from and the evidence."),
+  field_provenance ARRAY<STRUCT<field_name STRING OPTIONS(description="The Job Aid column this entry describes."), source STRING OPTIONS(description="DOCUMENT | INHERITED | DEFAULT | NOT_FOUND | NOT_APPLICABLE | CLASSIFICATION | MANUAL (MANUAL = reviewer correction; kept on relink and re-extraction)"), source_document_id STRING OPTIONS(description="Document the value came from (differs from document_id when INHERITED)."), page INT64 OPTIONS(description="Page of the evidence (1-based)."), evidence_quote STRING OPTIONS(description="Verbatim text from the source document that supports the value."), confidence FLOAT64 OPTIONS(description="Confidence in the value (0-1); copied from the source document when INHERITED."), quote_verified BOOL OPTIONS(description="Evidence quote found in the text layer: verbatim ignoring whitespace/case/punctuation, or its words in order with small gaps (table columns interleaved by the text layer).")>> OPTIONS(description="One entry per Job Aid field, plus client_name (and document_type when a reviewer corrected it): where the value came from and the evidence."),
   extraction_confidence FLOAT64 OPTIONS(description="Mean confidence of the fields found in the document."),
   needs_review BOOL OPTIONS(description="True when review_reasons is not empty or processing failed."),
   review_reasons ARRAY<STRING> OPTIONS(description="Why the row needs review, one entry per reason, each starting with classification:, client:, field:, missing:, link: or processing:."),
   pipeline_version STRING OPTIONS(description="Version of the pipeline code that produced the row."),
   model_name STRING OPTIONS(description="Gemini models used: <classification model>+<extraction model>."),
-  prompt_version STRING OPTIONS(description="Version of the classification and extraction prompts, the pages read and the field set, e.g. v2-first-page-relationship."),
+  prompt_version STRING OPTIONS(description="Version of the classification, extraction and Job Aid metadata prompts, the pages read and the field set, e.g. v3-first-page-all."),
   processing_status STRING OPTIONS(description="SUCCESS | FAILED"),
   error_message STRING OPTIONS(description="Why processing failed (processing_status = FAILED); NULL otherwise."),
   extracted_at TIMESTAMP OPTIONS(description="When stage 1 classified and extracted the file."),
@@ -115,17 +115,17 @@ CREATE TABLE IF NOT EXISTS `contract_metadata.vendor_contract_metadata` (
   file_type STRING OPTIONS(description="pdf | docx | doc"),
   file_size_bytes INT64 OPTIONS(description="Size of the uploaded file in bytes."),
   page_count INT64 OPTIONS(description="Pages of the original file (a legacy .doc is converted to PDF first). A .docx counts as 1 page because Word files have no fixed pages. First-page runs (prompt_version '*-first-page-*') read only page 1."),
-  ocr_used BOOL OPTIONS(description="True when one or more pages had no text layer and Gemini read the page images."),
+  ocr_used BOOL OPTIONS(description="True when one or more pages had no text layer and Gemini read the page images (or a Gemini transcription of them, for scans too large to attach)."),
   uploaded_at TIMESTAMP OPTIONS(description="Last-modified time of the original file."),
   first_page_text STRING OPTIONS(description="Text of page 1 (classification audit and version matching)."),
   document_text_uri STRING OPTIONS(description="gs:// URI of the page-tagged text extracted by the cloud pipeline; NULL for local runs."),
-  document_type STRING OPTIONS(description="Classification code from the config enum (e.g. MSA, SOW, AMENDMENT)."),
+  document_type STRING OPTIONS(description="Classification code from the config enum (e.g. MSA, SOW, AMENDMENT). A reviewer's correction has a field_provenance entry document_type with source MANUAL and is kept on relink and re-extraction."),
   document_subtype STRING OPTIONS(description="Finer free-text type from the classifier (e.g. Amended and Restated SOW)."),
   classification_confidence FLOAT64 OPTIONS(description="Classifier confidence (0-1). A low value adds a classification: review reason."),
   classification_reason STRING OPTIONS(description="The classifier's short explanation of document_type."),
   execution_status STRING OPTIONS(description="FULLY_EXECUTED | PARTIALLY_SIGNED | UNSIGNED | UNKNOWN"),
   counterparty_key STRING OPTIONS(description="Normalised vendor_name: lower case, without legal suffixes or d/b/a names (e.g. 'Guy Carpenter & Company, LLC' -> 'guy carpenter'). Used for clustering and relationship matching."),
-  counterparty_aliases ARRAY<STRING> OPTIONS(description="Other names of the same counterparty, normalised like counterparty_key: former, d/b/a and predecessor names stated on page 1 or in the counterparty name (e.g. 'united shore financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC). Recomputed by the linker; documents of renamed counterparties are matched through it."),
+  counterparty_aliases ARRAY<STRING> OPTIONS(description="Other names of the same counterparty, normalised like counterparty_key: former, d/b/a and predecessor names stated on page 1 or in the counterparty or legal entity name (e.g. 'united shore financial services' for United Wholesale Mortgage, LLC f/k/a United Shore Financial Services, LLC). Recomputed by the linker; documents of renamed counterparties are matched through it."),
   agreement_name STRING OPTIONS(description="Job Aid #1 Agreement Name [DOCUMENT]. Descriptive title identifying the vendor contract, master agreement, SOW or deal."),
   subtype STRING OPTIONS(description="Job Aid #2 Subtype [DEAL, inherits from parent]. Functional nature of the vendor agreement."),
   vendor_name STRING OPTIONS(description="Job Aid #3 Vendor Name [DEAL, inherits from parent]. Vendor (supplier) legal name."),
@@ -146,13 +146,13 @@ CREATE TABLE IF NOT EXISTS `contract_metadata.vendor_contract_metadata` (
   ai_approval_ticket STRING OPTIONS(description="Job Aid #17 AI Approval / Ticket Number [DEAL, inherits from parent, system of record: ServiceNow / Archer / AI Governance]. Architecture/InfoSec/Privacy/AI governance approval ticket."),
   pr_number STRING OPTIONS(description="Job Aid #18 PR # [DEAL, inherits from parent, system of record: Coupa / Oracle ERP]. Purchase Request / requisition number authorising the spend."),
   identifiers STRUCT<agreement_numbers ARRAY<STRING> OPTIONS(description="Agreement, Salesforce AR and legacy license numbers from the file name and text (e.g. 00137796.0, 10341.01), plus agreement_id on the sell side."), docusign_envelope_ids ARRAY<STRING> OPTIONS(description="DocuSign envelope ids (upper case)."), template_ids ARRAY<STRING> OPTIONS(description="Conga template ids (CLv...), plus template_id on the sell side. Not used for linking: templates are shared across customers."), other_ids ARRAY<STRING> OPTIONS(description="Other reference numbers, e.g. ServiceNow SR numbers and Adobe Sign document refs.")> OPTIONS(description="Identifiers found in the document (AR numbers, DocuSign envelopes, Conga templates). The linker matches citations and envelopes on them."),
-  field_provenance ARRAY<STRUCT<field_name STRING OPTIONS(description="The Job Aid column this entry describes."), source STRING OPTIONS(description="DOCUMENT | INHERITED | DEFAULT | NOT_FOUND | NOT_APPLICABLE | CLASSIFICATION | MANUAL (MANUAL = reviewer correction; kept on relink and re-extraction)"), source_document_id STRING OPTIONS(description="Document the value came from (differs from document_id when INHERITED)."), page INT64 OPTIONS(description="Page of the evidence (1-based)."), evidence_quote STRING OPTIONS(description="Verbatim text from the source document that supports the value."), confidence FLOAT64 OPTIONS(description="Confidence in the value (0-1); copied from the source document when INHERITED."), quote_verified BOOL OPTIONS(description="Evidence quote found verbatim (whitespace/case-insensitive) in the text layer.")>> OPTIONS(description="One entry per Job Aid field, plus client_name: where the value came from and the evidence."),
+  field_provenance ARRAY<STRUCT<field_name STRING OPTIONS(description="The Job Aid column this entry describes."), source STRING OPTIONS(description="DOCUMENT | INHERITED | DEFAULT | NOT_FOUND | NOT_APPLICABLE | CLASSIFICATION | MANUAL (MANUAL = reviewer correction; kept on relink and re-extraction)"), source_document_id STRING OPTIONS(description="Document the value came from (differs from document_id when INHERITED)."), page INT64 OPTIONS(description="Page of the evidence (1-based)."), evidence_quote STRING OPTIONS(description="Verbatim text from the source document that supports the value."), confidence FLOAT64 OPTIONS(description="Confidence in the value (0-1); copied from the source document when INHERITED."), quote_verified BOOL OPTIONS(description="Evidence quote found in the text layer: verbatim ignoring whitespace/case/punctuation, or its words in order with small gaps (table columns interleaved by the text layer).")>> OPTIONS(description="One entry per Job Aid field, plus client_name (and document_type when a reviewer corrected it): where the value came from and the evidence."),
   extraction_confidence FLOAT64 OPTIONS(description="Mean confidence of the fields found in the document."),
   needs_review BOOL OPTIONS(description="True when review_reasons is not empty or processing failed."),
   review_reasons ARRAY<STRING> OPTIONS(description="Why the row needs review, one entry per reason, each starting with classification:, client:, field:, missing:, link: or processing:."),
   pipeline_version STRING OPTIONS(description="Version of the pipeline code that produced the row."),
   model_name STRING OPTIONS(description="Gemini models used: <classification model>+<extraction model>."),
-  prompt_version STRING OPTIONS(description="Version of the classification and extraction prompts, the pages read and the field set, e.g. v2-first-page-relationship."),
+  prompt_version STRING OPTIONS(description="Version of the classification, extraction and Job Aid metadata prompts, the pages read and the field set, e.g. v3-first-page-all."),
   processing_status STRING OPTIONS(description="SUCCESS | FAILED"),
   error_message STRING OPTIONS(description="Why processing failed (processing_status = FAILED); NULL otherwise."),
   extracted_at TIMESTAMP OPTIONS(description="When stage 1 classified and extracted the file."),
@@ -215,3 +215,23 @@ CREATE TABLE IF NOT EXISTS `contract_metadata.document_hierarchy` (
 )
 CLUSTER BY side, client_id, root_document_id
 OPTIONS(description="Place of every document in its contract tree (parent, root, depth, ancestors, versions) for both sides, maintained by the linker. One client per tree.");
+
+-- Reviewer decisions from the UI's Human review page: one row per decision (both sides), append-only.
+-- The corrections themselves are written to the tables above as MANUAL values. The UI creates this table on the
+-- first decision when it does not exist.
+CREATE TABLE IF NOT EXISTS `contract_metadata.review_decisions` (
+  decision_id STRING NOT NULL OPTIONS(description="Primary key: UUIDv4 of the decision."),
+  side STRING NOT NULL OPTIONS(description="seller | vendor: the document table of the document."),
+  document_id STRING NOT NULL OPTIONS(description="The reviewed document (document_id in the side's document table)."),
+  client_id STRING OPTIONS(description="The document's client after the decision (clients.client_id, copied in)."),
+  file_name STRING OPTIONS(description="file_name of the document (copied in)."),
+  decision STRING NOT NULL OPTIONS(description="APPROVED (the metadata is correct, after the corrections in changes) | REJECTED (not usable as extracted; see comment) | CORRECTED (corrections saved, review not finished) | REEXTRACT_REQUESTED (the file should be extracted again) | REOPENED (back to the review queue). The latest decision sets the document's review status in the UI until the file is extracted again."),
+  reviewer STRING OPTIONS(description="Who decided: the signed-in user's email, else the account running the UI."),
+  comment STRING OPTIONS(description="The reviewer's note; required for REJECTED."),
+  changes ARRAY<STRUCT<field_name STRING OPTIONS(description="What changed: a Job Aid column, client_name, client_id, document_type, parent_document_id or parent_relationship."), old_value STRING OPTIONS(description="Value before the change, as text (JSON for lists and structs); NULL when empty."), new_value STRING OPTIONS(description="Value after the change, as text (JSON for lists and structs); NULL when cleared, '(automatic)' when the reviewer handed client_id or the parent back to the linker.")>> OPTIONS(description="Corrections saved with the decision, one entry per changed value. They are written to the document tables as MANUAL values (field_provenance.source, client_match, link_method)."),
+  extracted_at TIMESTAMP OPTIONS(description="extracted_at of the document when it was reviewed: the extraction the decision is about."),
+  decided_at TIMESTAMP NOT NULL OPTIONS(description="When the decision was recorded."),
+  PRIMARY KEY (decision_id) NOT ENFORCED
+)
+CLUSTER BY side, document_id
+OPTIONS(description="Audit trail of the reviewers' decisions (approve, reject, correct, re-extract, reopen) for both sides. The latest decision per document sets its review status in the UI until the file is extracted again.");

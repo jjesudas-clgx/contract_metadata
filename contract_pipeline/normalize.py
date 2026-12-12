@@ -1,6 +1,7 @@
 """Deterministic clean-up of LLM output: type coercion, canonical forms, quote verification."""
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 from datetime import date, datetime
@@ -281,16 +282,59 @@ def _squash(s: str) -> str:
     return re.sub(r"[^0-9a-z]", "", s)  # drops whitespace, so small-caps artifacts like 'T HIS A MENDMENT' still match
 
 
+def _words(s: str) -> list[str]:
+    return re.findall(r"[0-9a-z]+", unicodedata.normalize("NFKC", s).lower())
+
+
+def _in_order(quote: list[str], text: list[str], max_gap: int = 20) -> bool:
+    """The quote's words occur in the text in order, each within max_gap words of the previous one, with up to 10%
+    of the words (never numbers) missing. Table layouts read row by row interleave columns ('Name: John Fisher Name:
+    Garret Gray'), so a quote of one column is not contiguous in the text layer."""
+    max_miss = len(quote) // 10
+    where: dict[str, list[int]] = {}
+    for i, w in enumerate(text):
+        where.setdefault(w, []).append(i)
+    for anchor in range(max_miss + 1):
+        if any(c.isdigit() for w in quote[:anchor] for c in w):
+            break
+        for start in where.get(quote[anchor], []):
+            pos, miss = start, anchor
+            for w in quote[anchor + 1:]:
+                hits = where.get(w, [])
+                j = bisect.bisect_right(hits, pos)
+                if j < len(hits) and hits[j] - pos <= max_gap:
+                    pos = hits[j]
+                else:
+                    miss += 1
+                    if miss > max_miss or any(c.isdigit() for c in w):
+                        break
+            else:
+                return True
+    return False
+
+
+def _found(quote: str, on_page: str | None, whole: str) -> bool:
+    q = _squash(quote)
+    if (on_page is not None and q in _squash(on_page)) or q in _squash(whole):
+        return True
+    words = _words(quote)
+    if len(words) < 4:
+        return False
+    return (on_page is not None and _in_order(words, _words(on_page))) or _in_order(words, _words(whole))
+
+
 def verify_quote(quote: str | None, page_texts: list[str], page: int | None = None) -> bool | None:
-    """True if the evidence quote occurs in the text layer; None when there is nothing to check against."""
+    """True if the evidence quote occurs in the text layer, verbatim apart from whitespace, case and punctuation, or
+    as its words in order with small gaps (columns interleaved by the text layer; at least 4 words). Snippets joined
+    with '...' are checked one by one. None when there is nothing to check against."""
     if not quote or not any(t.strip() for t in page_texts):
         return None
-    q = _squash(quote)
-    if len(q) < 4:
+    if len(_squash(quote)) < 4:
         return None
-    if page and 1 <= page <= len(page_texts) and q in _squash(page_texts[page - 1]):
-        return True
-    return q in _squash("\n".join(page_texts))
+    on_page = page_texts[page - 1] if page and 1 <= page <= len(page_texts) else None
+    whole = "\n".join(page_texts)
+    parts = [p for p in re.split(r"\.{3,}|\u2026", quote) if len(_squash(p)) >= 4] or [quote]
+    return all(_found(p, on_page, whole) for p in parts)
 
 
 def title_tokens(s: str | None) -> set[str]:
