@@ -1,0 +1,138 @@
+# Cotality dual light/dark theme for the contract intelligence UI.
+# Brand colours from cotality.com: warm near-black #1E1405, cream #F7EFE2, azure #148DEF (#0B6FC1 tint for text and
+# buttons, 5.2:1 with white), teal, coral, indigo, emerald, sunray, magenta and crimson tints for charts. The sidebar
+# is the dark brand surface in both modes, so the white Cotality logo always has contrast. Inter is the site font.
+# Streamlit reads this file because it sits next to the entrypoint (ui/streamlit_app.py).
+
+[client]
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap"
+headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "12.5px"
+headingFontSizes = ["28px", "20px", "16px", "15px", "14px", "12px"]
+headingFontWeights = [650, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.85rem"
+metricValueFontWeight = 650
+baseRadius = "0.75rem"
+buttonRadius = "0.6rem"
+showWidgetBorder = true
+showSidebarBorder = false
+linkUnderline = false
+paddingTop = "1rem"
+paddingBottom = "3rem"
+
+[theme.sidebar]
+paddingTop = "1.25rem"
+paddingBottom = "1.5rem"
+
+[theme.light]
+primaryColor = "#0B6FC1"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F6F3EE"
+codeBackgroundColor = "#F6F3EE"
+textColor = "#1E1405"
+linkColor = "#0B6FC1"
+borderColor = "#E6E0D6"
+codeTextColor = "#4A3F30"
+blueColor = "#0B6FC1"
+greenColor = "#287A4D"
+yellowColor = "#B7860B"
+orangeColor = "#D35F2E"
+redColor = "#D82D41"
+violetColor = "#7A2FD0"
+grayColor = "#7A6F60"
+chartCategoricalColors = [
+    "#0B6FC1",
+    "#077982",
+    "#EC7346",
+    "#4C32DF",
+    "#287A4D",
+    "#F0B113",
+    "#BD26B3",
+    "#D82D41",
+]
+chartSequentialColors = [
+    "#EAF4FD",
+    "#D0E6FA",
+    "#ADD3F6",
+    "#84BCF1",
+    "#5AA5EC",
+    "#2F8EE6",
+    "#0F79D6",
+    "#0B6FC1",
+    "#09589A",
+    "#063F6E",
+]
+dataframeBorderColor = "#E6E0D6"
+dataframeHeaderBackgroundColor = "#FAF8F4"
+dataframeHeaderTextColor = "#6B604F"
+
+[theme.dark]
+primaryColor = "#1677CC"
+backgroundColor = "#15110B"
+secondaryBackgroundColor = "#221B12"
+codeBackgroundColor = "#221B12"
+textColor = "#F4EDE1"
+linkColor = "#6CB6F5"
+borderColor = "#3A3024"
+codeTextColor = "#D9CFBF"
+blueColor = "#4FA6F2"
+greenColor = "#4CB07A"
+yellowColor = "#FFCD2E"
+orangeColor = "#FF8E65"
+redColor = "#F1576A"
+violetColor = "#B45CF5"
+grayColor = "#A39887"
+chartCategoricalColors = [
+    "#3A9BEF",
+    "#14A9B0",
+    "#FF8E65",
+    "#7D66FF",
+    "#46AE74",
+    "#FFCD2E",
+    "#E04FD6",
+    "#F1576A",
+]
+chartSequentialColors = [
+    "#0E1E2E",
+    "#10304A",
+    "#124266",
+    "#155584",
+    "#1868A3",
+    "#1D7BC2",
+    "#2D8EDB",
+    "#55A5E8",
+    "#83BDF0",
+    "#B5D8F7",
+]
+dataframeBorderColor = "#3A3024"
+dataframeHeaderBackgroundColor = "#1B150E"
+dataframeHeaderTextColor = "#B9AE9C"
+
+[theme.light.sidebar]
+backgroundColor = "#1E1405"
+secondaryBackgroundColor = "#2D2214"
+codeBackgroundColor = "#2D2214"
+textColor = "#F7EFE2"
+codeTextColor = "#F7EFE2"
+borderColor = "#3D3020"
+primaryColor = "#148DEF"
+linkColor = "#7CC0FF"
+
+[theme.dark.sidebar]
+backgroundColor = "#1E1405"
+secondaryBackgroundColor = "#2D2214"
+codeBackgroundColor = "#2D2214"
+textColor = "#F7EFE2"
+codeTextColor = "#F7EFE2"
+borderColor = "#3D3020"
+primaryColor = "#148DEF"
+linkColor = "#7CC0FF"

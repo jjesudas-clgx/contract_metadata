@@ -1,0 +1,6 @@
+# Streamlit UI (ui/streamlit_app.py) on top of the pipeline requirements.
+# Install: python -m pip install -r requirements-ui.txt
+-r requirements.txt
+streamlit>=1.68,<2
+pandas>=2.2
+pyarrow>=16
