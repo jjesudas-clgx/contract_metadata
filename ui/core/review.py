@@ -23,20 +23,20 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-from core import data
+from core import data, documents
 from contract_pipeline.clients import ClientRegistry  # noqa: E402 - core.data puts the project root on sys.path
 from contract_pipeline.config import ALL_FIELDS, PARENT_RELATIONSHIPS, FieldSpec, SideConfig, load_side  # noqa: E402
 from contract_pipeline.extractor import (  # noqa: E402
     add_own_identifiers, canonical, counterparty_name, empty_value, provenance, utcnow)
 from contract_pipeline.linker import relink  # noqa: E402
 from contract_pipeline.normalize import counterparty_key, is_empty  # noqa: E402
-from contract_pipeline.pipeline import input_files, sync_clients  # noqa: E402
+from contract_pipeline.pipeline import SUFFIXES, sync_clients  # noqa: E402
 from contract_pipeline.prompts import field_set_of  # noqa: E402
 from contract_pipeline.store import BigQueryTableStore, LocalResultStore, plain  # noqa: E402
 
@@ -223,12 +223,17 @@ def discard(document_id: str) -> None:
 
 
 def scope_text(rv: Review) -> str:
-    """Which field set and pages the extraction covered, e.g. 'Relationship field set, read from page 1'."""
+    """Which field set and pages the extraction covered, e.g. 'Relationship field set, read from page 1'. From prompt
+    v3 the full field set includes the Job Aid metadata call, which reads every page even in a first-page run."""
     version = rv.row.get("prompt_version") or ""
     field_set = field_set_of(version) or ALL_FIELDS
     name = "Full" if field_set == ALL_FIELDS else field_set.replace("_", " ").capitalize()
-    pages = "every page" if "-full-document-" in version else "page 1"
-    return f"{name} field set, read from {pages}"
+    if "-full-document-" in version:
+        return f"{name} field set, read from every page"
+    release = re.match(r"v(\d+)-", version)
+    if field_set == ALL_FIELDS and release and int(release.group(1)) >= 3:
+        return f"{name} field set: Job Aid metadata read from every page, link fields from page 1"
+    return f"{name} field set, read from page 1"
 
 
 def unextracted(rv: Review) -> list[FieldSpec]:
@@ -817,21 +822,28 @@ class Rerun:
 
 
 def rerun_plan(rv: Review) -> Rerun:
-    """The pipeline run that extracts the document's file again with its field set and pages, then relinks it."""
+    """The pipeline run that reads the document's file from the contracts bucket and extracts it again with its field
+    set and pages, then relinks it."""
     s = data.settings()
     version = rv.row.get("prompt_version") or ""
     name = str(rv.row.get("file_name") or "").replace("\\", "/")
-    args = ("--side", rv.side, "--steps", "extract,link", "--fields", field_set_of(version) or ALL_FIELDS,
-            "--pages", "all" if "-full-document-" in version else "first", "--only", name, "--force")
+    args = ("--side", rv.side, "--source", "bucket", "--steps", "extract,link",
+            "--fields", field_set_of(version) or ALL_FIELDS, "--pages", "all" if "-full-document-" in version else "first",
+            "--only", name, "--force")
     if not (s.litellm_api_base and s.litellm_api_key):
         return Rerun(args, "LITELLM_API_BASE and LITELLM_API_KEY are not set for the UI, so it can't call the model.")
-    folder = s.input_dirs[rv.side]
+    target = documents.bucket()
+    if target is None:
+        return Rerun(args, "CONTRACTS_BUCKET is not set, so the pipeline can't read the file from Cloud Storage.")
     try:
-        matches = input_files(folder, name)
-    except FileNotFoundError:
-        return Rerun(args, f"The input folder `{folder}` is not on this machine.")
-    if not matches:
-        return Rerun(args, f"The file is no longer in the input folder `{folder}`.")
+        listed = documents.bucket_files(target)
+    except Exception as error:  # noqa: BLE001 - the reason the run can't start
+        return Rerun(args, f"The contracts bucket could not be listed ({type(error).__name__}: {error}).")
+    names = [n for n in listed.loc[listed["side"].eq(rv.side), "file_name"]
+             if PurePosixPath(n).suffix.lower() in SUFFIXES]
+    if name not in names:
+        return Rerun(args, f"The file is not in the contracts bucket at `{target.uri(rv.side, name)}`.")
+    matches = [n for n in names if name.lower() in n.lower()]
     if len(matches) > 1:
         return Rerun(args, f"`--only` matches {len(matches)} files, so the run would extract all of them.")
     return Rerun(args, None)

@@ -325,15 +325,20 @@ def download(controls, ref: documents.FileRef) -> None:
 def first_page(ref: documents.FileRef, pages: int | None) -> None:
     """A picture of the first page, or the start of a Word file's text."""
     if not documents.available(ref):
-        st.info("The original file is not on this machine or in Cloud Storage.", icon=":material/draft:")
+        st.info(documents.missing_note(ref), icon=":material/draft:")
         return
     try:
         with st.spinner("Drawing the first page…"):
-            image = documents.render_page(ref, 1, None, PREVIEW_SCALE)
-            text = "" if image is not None else next((t for t in documents.page_texts(ref) if t.strip()), "")
+            found = documents.file_bytes(ref) is not None
+            image = documents.render_page(ref, 1, None, PREVIEW_SCALE) if found else None
+            text = "" if image is not None or not found else next(
+                (t for t in documents.page_texts(ref) if t.strip()), "")
     except Exception as error:  # noqa: BLE001 - a storage or parsing failure leaves the preview empty
         st.warning("The file could not be opened.", icon=":material/broken_image:")
         st.caption(md(f"{type(error).__name__}: {data.truncate(str(error), 300)}"))
+        return
+    if not found:
+        st.info(documents.missing_note(ref), icon=":material/draft:")
         return
     if image is not None:
         with st.container(horizontal=True, horizontal_alignment="center"):
@@ -469,7 +474,7 @@ def reader(ref: documents.FileRef, title: str) -> None:
         st.code(f"{type(error).__name__}: {error}", language=None, wrap_lines=True)
         return
     if not found:
-        st.info("The original file is not on this machine or in Cloud Storage.", icon=":material/draft:")
+        st.info(documents.missing_note(ref), icon=":material/draft:")
         return
     with st.container(horizontal=True, vertical_alignment="center", gap="small"):
         with st.container(gap=None):
@@ -621,14 +626,14 @@ def upload_dialog(all_docs: pd.DataFrame) -> None:
     if target is None:
         st.info(
             "Set `CONTRACTS_BUCKET` in the project's `.env` file to a Cloud Storage location, such as "
-            "`gs://my-bucket/contracts`, and restart the app. Files are uploaded to its `seller/` or `vendor/` "
+            "`gs://my-bucket/contracts`, and restart the app. Files are uploaded to its `seller_data/` or `vendor_data/` "
             "folder, so the signed-in account needs the Storage Object Creator and Storage Object Viewer roles on "
             "the bucket.",
             title="Uploads are not set up",
             icon=":material/cloud_off:",
         )
-        st.caption("Until then, copy contract files to the `data/seller` or `data/vendor` folder and run "
-                   "`python run_pipeline.py`.")
+        st.caption("Until then, run the pipeline over the local input folders: "
+                   "`python run_pipeline.py --source local`.")
         return
 
     current = components.current_side()

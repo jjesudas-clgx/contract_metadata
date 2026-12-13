@@ -9,10 +9,9 @@ cites the documents and pages each answer rests on.
   of each link, and the agreements the family cites that have not been uploaded.
 
 ``Agent.run`` talks to the model through the LiteLLM proxy and yields events as it works (a step starting or
-finishing, answer text), recording everything in a ``Turn`` that the page stores and redraws. Every model call is
-reserved against the assistant's own spend cap (ASSISTANT_BUDGET_USD) before it is sent and settled with the cost the
-proxy reports. Without a model (no LiteLLM key, or the cap is reached) the agent answers in search-only mode: the
-passages that best match the question, cited like an answer.
+finishing, answer text), recording everything in a ``Turn`` that the page stores and redraws. Every model call's cost,
+as the proxy reports it, is recorded in the assistant's own spend ledger. Without a model (no LiteLLM key) the agent
+answers in search-only mode: the passages that best match the question, cited like an answer.
 """
 from __future__ import annotations
 
@@ -46,7 +45,6 @@ HISTORY_TURNS = 6  # earlier exchanges of the chat sent with a question
 ATTEMPTS = 3  # tries of a model call that fails before it streams anything
 TIMEOUT = (15, 180)  # connect, read (seconds)
 PRICE_FACTOR = 1.1  # the proxy's price over llm.PRICE_IN / PRICE_OUT
-RESERVE_FACTOR = 1.25  # margin of the worst-case reservation over the estimate
 CHARS_PER_TOKEN = 3.0
 
 SQL_ROWS = 200
@@ -981,14 +979,8 @@ def configured() -> bool:
 
 
 @st.cache_resource(show_spinner=False)
-def ledger() -> llm.BudgetLedger:
-    s = data.settings()
-    return llm.BudgetLedger(s.assistant_ledger_path, s.assistant_budget_usd)
-
-
-def budget_left() -> float:
-    book = ledger()
-    return max(book.cap - book.spent, 0.0)
+def ledger() -> llm.SpendLedger:
+    return llm.SpendLedger(data.settings().assistant_ledger_path)
 
 
 @dataclass(frozen=True)
@@ -1029,28 +1021,27 @@ def _call_cost(response: requests.Response, usage: dict[str, Any]) -> float:
 
 
 class ChatModel:
-    """Streaming chat completions with tools through the LiteLLM proxy, within the assistant's spend cap."""
+    """Streaming chat completions with tools through the LiteLLM proxy, with each call's cost recorded."""
 
-    def __init__(self, budget: llm.BudgetLedger | None = None) -> None:
+    def __init__(self, spend: llm.SpendLedger | None = None) -> None:
         s = data.settings()
         self.url = s.litellm_api_base.rstrip("/") + "/v1/chat/completions"
         self.model = s.assistant_model
         self.effort = s.reasoning_effort
-        self.ledger = budget or ledger()
+        self.ledger = spend or ledger()
         self._headers = {"Authorization": f"Bearer {s.litellm_api_key}", "Content-Type": "application/json"}
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                tool_choice: str = "auto") -> Iterator[str | Completion]:
-        """The answer's text as it arrives, then the Completion. Raises AssistantError or llm.BudgetExceeded."""
+        """The answer's text as it arrives, then the Completion. Raises AssistantError."""
         body: dict[str, Any] = {"model": self.model, "messages": messages, "tools": tools, "tool_choice": tool_choice,
                                 "max_tokens": MAX_TOKENS, "stream": True, "stream_options": {"include_usage": True}}
         if self.effort:
             body["reasoning_effort"] = self.effort
         prompt_tokens = len(json.dumps(messages, ensure_ascii=False)) / CHARS_PER_TOKEN + 1500
         input_cost = prompt_tokens * llm.PRICE_IN * PRICE_FACTOR
-        estimate = (input_cost + MAX_TOKENS * llm.PRICE_OUT * PRICE_FACTOR) * RESERVE_FACTOR
+        estimate = input_cost + MAX_TOKENS * llm.PRICE_OUT * PRICE_FACTOR  # worst case, when the proxy doesn't say
         for attempt in range(1, ATTEMPTS + 1):
-            self.ledger.reserve(estimate)
             record = {"at": datetime.now(timezone.utc).isoformat(), "call": "assistant", "attempt": attempt,
                       "messages": len(messages)}
             started, settled, text = time.monotonic(), False, []
@@ -1059,8 +1050,7 @@ class ChatModel:
                 nonlocal settled
                 if not settled:
                     settled = True
-                    self.ledger.settle(estimate, cost, {**record, **details,
-                                                        "seconds": round(time.monotonic() - started, 2)})
+                    self.ledger.record(cost, {**record, **details, "seconds": round(time.monotonic() - started, 2)})
 
             try:
                 try:
@@ -1151,10 +1141,6 @@ class Agent:
             else:
                 yield from self._converse(turn, history)
             turn.state = "complete"
-        except llm.BudgetExceeded:
-            turn.state = "error"
-            turn.error = (f"The assistant's spend cap of ${ledger().cap:,.2f} is reached. Raise "
-                          "ASSISTANT_BUDGET_USD in .env and restart the app to continue.")
         except AssistantError as error:
             turn.state, turn.error = "error", str(error)
         except Exception as error:  # noqa: BLE001 - shown in the chat instead of breaking the page

@@ -300,9 +300,7 @@ def viewer(rv: review.Review, focus: review.FieldView | None) -> None:
             return
         if not found:
             card_header(md(ref.name), "Original file")
-            st.info(f"The original file is not on this machine or in Cloud Storage, so it can't be shown. Check the "
-                    f"{data.SIDES[rv.side].lower()} input folder, or the file's URI `{rv.doc['gcs_uri']}`.",
-                    icon=":material/draft:")
+            st.info(f"{documents.missing_note(ref)} It can't be shown.", icon=":material/draft:")
             return
         if pages:
             pdf_view(rv, ref, pages, focus)

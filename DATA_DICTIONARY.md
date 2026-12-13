@@ -94,7 +94,7 @@ read less data.
 
 | Column | Type | What it holds |
 | --- | --- | --- |
-| `document_id` | STRING | Unique id of the document, generated from the side and the file's path in the input folder (UUIDv5), so the same file always updates the same row. A renamed or moved file gets a new id (delete the old row). |
+| `document_id` | STRING | Unique id of the document, generated from the side and the file's path in the side's folder (UUIDv5), so the same file always updates the same row. A renamed or moved file gets a new id (delete the old row). |
 | `client_id` | STRING | The client the document belongs to (`clients.client_id`). All documents of a contract family have the same client, and documents of different clients are never linked. NULL when no client was found (the row is flagged for review). |
 | `client_name` | STRING | The client's name exactly as the document writes it: from the parties clause of the first paragraph ("... between CoreLogic Solutions, LLC and United Wholesale Mortgage, LLC ..."), otherwise from the top of page 1 (letterhead, company name, a "Customer:" field). Never from signature blocks, notice addresses, later pages, file names or folder names. |
 | `client_name_source` | STRING | Where `client_name` was found: `PARTIES_CLAUSE` or `OPENING_BLOCK`. NULL when page 1 names no client. |
@@ -104,8 +104,8 @@ read less data.
 
 | Column | Type | What it holds |
 | --- | --- | --- |
-| `file_name` | STRING | Path of the file relative to the side's input folder. |
-| `gcs_uri` | STRING | Location of the original file. The pipeline reads local files today, so this is a `file:///` path; the column is meant for the `gs://` path once documents are read from Cloud Storage. |
+| `file_name` | STRING | Path of the file relative to the side's folder: `<CONTRACTS_BUCKET>/<side>_data/` (`seller_data/`, `vendor_data/`), or the local input folder for a `--source local` run. |
+| `gcs_uri` | STRING | Location of the original file: its `gs://` path in the contracts bucket, from which the UI reads it. A `--source local` run stores a `file:///` path; the UI then reads `<CONTRACTS_BUCKET>/<side>_data/<file_name>`. |
 | `file_type` | STRING | `pdf`, `docx` or `doc`. |
 | `file_size_bytes` | INT64 | Size of the file in bytes. |
 | `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). First-page runs read only page 1, whatever this number. |

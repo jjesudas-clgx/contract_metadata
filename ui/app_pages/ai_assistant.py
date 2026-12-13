@@ -28,7 +28,6 @@ CHIP_CHARS = 34
 RECENT_CHATS = 12
 TITLE_CHARS = 60
 MAX_QUESTION = 2000
-MIN_BUDGET = 0.15  # below this the assistant answers in search-only mode
 REDRAW_SECONDS = 0.08
 CURSOR = ":primary[▍]"
 AVATAR = str(ASSETS / "cotality_mark.svg")
@@ -91,10 +90,6 @@ def answer_mode() -> tuple[assistant.ChatModel | None, str | None]:
     if not assistant.configured():
         return None, ("The AI model isn't connected: set LITELLM_API_BASE and LITELLM_API_KEY in .env and restart the "
                       "app. Until then, each answer is the passages of the contracts that best match the question.")
-    if assistant.budget_left() < MIN_BUDGET:
-        return None, (f"The assistant's spend cap of ${assistant.ledger().cap:,.2f} is used up: raise "
-                      "ASSISTANT_BUDGET_USD in .env and restart the app. Until then, each answer is the passages of "
-                      "the contracts that best match the question.")
     return assistant.ChatModel(), None
 
 
@@ -168,10 +163,9 @@ def header_actions(actions, model: assistant.ChatModel | None, offline: str | No
         if model is not None:
             st.badge(model.model, icon=":material/neurology:", color="blue",
                      help="The model that answers, through the LiteLLM proxy")
-            book = assistant.ledger()
-            st.badge(f"${assistant.budget_left():,.2f} left", icon=":material/account_balance_wallet:", color="gray",
-                     help=f"Of the assistant's ${book.cap:,.2f} spend cap (ASSISTANT_BUDGET_USD in .env). An answer "
-                          "usually costs a few cents.")
+            st.badge(f"${assistant.ledger().spent:,.2f} spent", icon=":material/account_balance_wallet:",
+                     color="gray", help="The assistant's LiteLLM spend so far (output/assistant_spend.json). An "
+                                        "answer usually costs a few cents.")
         else:
             st.badge("Search-only mode", icon=":material/manage_search:", color="orange", help=offline)
         st.toggle("Reasoning trace", key="as_show_trace",
@@ -576,8 +570,7 @@ def source_dialog(number: int, source: Source, docs: pd.DataFrame) -> None:
             with st.container(height=VIEW_HEIGHT, border=True):
                 st.markdown(components.highlight_text("\n\n".join(documents.page_texts(ref)), source.quote))
         else:
-            st.info("The original file is not on this machine or in Cloud Storage, so the page can't be shown.",
-                    icon=":material/draft:")
+            st.info(f"{documents.missing_note(ref)} The page can't be shown.", icon=":material/draft:")
             if source.quote:
                 st.caption(f"“{md(source.quote)}”")
     else:

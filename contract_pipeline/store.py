@@ -139,11 +139,11 @@ def google_credentials():
         return Credentials(_gcloud_token())
 
 
-def bigquery_client(project: str, location: str | None = None):
-    """BigQuery client with google_credentials()."""
+def bigquery_client(project: str, location: str | None = None, credentials=None):
+    """BigQuery client with the given credentials, or google_credentials()."""
     from google.cloud import bigquery
 
-    return bigquery.Client(project=project, credentials=google_credentials(), location=location)
+    return bigquery.Client(project=project, credentials=credentials or google_credentials(), location=location)
 
 
 def _gcloud_token() -> str:
@@ -167,6 +167,11 @@ class BigQueryTableStore:
 
     def _ref(self, name):
         return f"{self.client.project}.{self.dataset}.{name}"
+
+    def document_status(self, cfg: SideConfig) -> dict[str, str]:
+        """document_id -> processing_status of every document of the side."""
+        sql = f"SELECT document_id, processing_status FROM `{self._ref(cfg.table)}`"
+        return {r["document_id"]: r["processing_status"] for r in self.client.query(sql).result()}
 
     def fetch_related(self, cfg: SideConfig, bases, ids, document_ids=(), client_ids=()):
         """Documents matching the group (ids, clients, counterparty bases, identifiers) plus every document in their

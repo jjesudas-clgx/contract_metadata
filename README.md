@@ -1,12 +1,13 @@
 # Contract metadata pipeline
 
-One command takes the contracts in `data/` through the Cotality LiteLLM proxy (Gemini) and into BigQuery:
+One command takes the contracts in the contracts bucket (`CONTRACTS_BUCKET`) through the Cotality LiteLLM proxy (Gemini)
+and into BigQuery:
 
 ```
-data/<side>/*.pdf|docx|doc --extract--> output/results --link--> BigQuery tables --export--> output/reports
-                            (classify +                  (document table, clients,
-                             Job Aid metadata +           relationships, contract hierarchy)
-                             relationship fields)
+gs://<bucket>/<side>_data/*.pdf|docx|doc --extract--> output/results --link--> BigQuery tables --export--> output/reports
+                                          (classify +                  (document table, clients,
+                                           Job Aid metadata +           relationships, contract hierarchy)
+                                           relationship fields)
 ```
 
 A run extracts **every Job Aid field** (42 sell-side, 19 buy-side) into `sell_side_contract_metadata` and
@@ -31,7 +32,7 @@ client. See [Clients](#clients).
 | `sql/tables.sql`, `sql/graph.sql` | BigQuery DDL: the six tables, then the views and the property graph over them. |
 | `ui/` | Contract Intelligence, the Streamlit UI over the BigQuery data (see [User interface](#user-interface)). |
 | `DATA_DICTIONARY.md` | What every BigQuery table, view and column holds, why it is there and how it is filled. |
-| `data/seller/`, `data/vendor/` | Input contracts (local only, not in source control). |
+| `data/seller/`, `data/vendor/` | Optional local input folders, read only with `--source local` (not in source control). The contracts, with their subfolders, are in `gs://clgx-docintdisco-app-reg-uc238/contract-metadata/seller_data/` and `.../vendor_data/`, which the pipeline and the UI read. |
 | `output/` | Generated: results, reports, logs, LiteLLM spend ledger. |
 | `archive/` | Earlier designs (`design`, `design_v2`, `design_v3`) and reference documents. Not used by the pipeline. |
 
@@ -44,7 +45,7 @@ client. See [Clients](#clients).
 | `parse.py` | File bytes to page texts and identifiers; first-page slicing. |
 | `prompts.py` | Renders `prompts/*.txt`; `PROMPT_VERSION`. |
 | `metadata.py` | The Job Aid metadata call: its prompt and answer template, and the mapping of its answer to the columns. |
-| `llm.py` | LiteLLM client, transcription of scanned documents too large to attach, and the hard spend cap (`BudgetLedger`). |
+| `llm.py` | LiteLLM client, transcription of scanned documents too large to attach, and the ledger of cost and tokens (`SpendLedger`). |
 | `extractor.py` | One file to one result row (classification, Job Aid metadata, relationship fields, client name, citations). |
 | `linker.py` | Results to BigQuery rows: each document's client, `document_relationships` and `document_hierarchy`. |
 | `clients.py` | Client registry (`config/clients.json`), client name to client, rows of the `clients` table. |
@@ -93,16 +94,16 @@ then the tables, run both files again and rerun the pipeline (rows written by re
 | `--steps` | `extract,link,export` | Comma-separated subset of the steps. |
 | `--pages first\|all` | `first` | Pages the classification and relationship-field calls read: page 1 of each PDF, or every page. The metadata call always reads every page. |
 | `--fields` | `all` | `all`: every Job Aid field (the metadata call plus the relationship-field call). Or a field set from the config's `field_sets` (e.g. `relationship`): only its fields, from the relationship-field call, no metadata call. |
-| `--only TEXT` | | Only files whose path (relative to the input folder) contains TEXT. |
+| `--source bucket\|local` | `bucket` when `CONTRACTS_BUCKET` is set, else `local` | Extract: read the files from the contracts bucket (`<CONTRACTS_BUCKET>/<side>_data/`), or from the local input folders (`SELLER_INPUT_DIR`, `VENDOR_INPUT_DIR`). |
+| `--only TEXT` | | Only files whose path (relative to the side's folder) contains TEXT. |
 | `--limit N` | | At most N files per side. |
 | `--workers N` | `4` | Parallel LLM requests. |
-| `--budget USD` | `LITELLM_BUDGET_USD` or 50 | Hard cap on the cumulative LiteLLM spend. |
 | `--reasoning-effort` | `LITELLM_REASONING_EFFORT` or `low` | Passed to the model (`none` to omit). |
 | `--force` | | Re-extract files that already have an up-to-date result. |
 | `--reload` | | Link: reload every stored result, not only new ones (e.g. after the tables were reset). |
 | `--env-file PATH` | `.env` | Settings file; environment variables override it. |
 
-Exit code: 0 success, 1 some files failed, the budget cap stopped the run or a step raised an error (see the log),
+Exit code: 0 success, 1 some files failed or a step raised an error (see the log),
 2 configuration error, 130 interrupted (Ctrl+C).
 
 ## User interface
@@ -126,32 +127,49 @@ gcloud auth application-default login
 | AI contract assistant | Chat about the contracts. The assistant answers from read-only SQL over BigQuery, full-text search of the contract pages and the contract families, and cites the documents and pages it used. |
 
 The sidebar filters every page by contract side, and pages link to each other (for example from a graph node to its
-review). Data is cached for 15 minutes; **Refresh data** reloads it. Times are shown in the browser's time zone.
+review). Data is cached for 15 minutes; **Refresh data** reloads it. Times are shown in the browser's time zone. The
+**Manual upload** switch in the sidebar's bottom-left corner swaps the five pages for the manual upload page (see
+below) and back; the dashboard page you were on and its contract side are kept.
 
 UI settings, in `.env` (see `.env.example`):
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `CONTRACTS_BUCKET` | (empty) | `gs://bucket` or `gs://bucket/folder` for uploads from the Document repository; files go to `<location>/<side>/<file name>`. Uploading is disabled while it is empty. Needs the Storage Object Creator and Storage Object Viewer roles on the bucket. |
-| `ASSISTANT_MODEL` | `LITELLM_MODEL` | Model of the AI assistant, through the same LiteLLM proxy. |
-| `ASSISTANT_BUDGET_USD` | `5` | Hard cap on the assistant's cumulative spend, separate from the pipeline's. When it is reached, or no LiteLLM key is set, the assistant answers with the best matching passages instead. |
+| `CONTRACTS_BUCKET` | (empty) | `gs://bucket` or `gs://bucket/folder`: where the contract files are, as `<location>/<side>_data/<file name>` (`seller_data/` or `vendor_data/`). The UI reads the original files from it and uploads new files to it (Document repository and manual upload page), and the pipeline extracts from it. Uploading and processing are disabled while it is empty. Needs the Storage Object Creator and Storage Object Viewer roles on the bucket. |
+| `ASSISTANT_MODEL` | `LITELLM_MODEL` | Model of the AI assistant, through the same LiteLLM proxy. Without a LiteLLM key the assistant answers with the best matching passages instead. |
 
 Notes:
 
 - **Uploads.** The repository lists files in `CONTRACTS_BUCKET` that are not in BigQuery yet as *waiting for the
-  pipeline*. `run_pipeline.py` reads `data/<side>`, so the files are processed once they are in the input folder.
-- **Reading files.** Page images and the highlighted evidence need the original file: in `data/<side>` on the
-  machine running the UI, or at the `gs://` URI stored for the document.
+  pipeline*. Process them from the manual upload page, or with `run_pipeline.py`.
+- **Manual upload.** Add sell-side and vendor contracts (PDF, DOCX, DOC) by selecting files, selecting a folder or
+  typing the path of a folder on the machine running the UI; folders are read with their subfolders. The page checks
+  each file before **Upload**: a file whose name or content (MD5) is already in the bucket, or that repeats another
+  selected file, is not uploaded, and no file in the bucket is ever replaced. **Start processing** runs the pipeline on
+  the bucket's `seller_data/` and `vendor_data/` folders in the background: it extracts the new files with LiteLLM
+  (`LITELLM_API_BASE` and `LITELLM_API_KEY` must be set), links their
+  relationships and writes both to BigQuery, as `--steps extract,link` does. A file is skipped when its document
+  (side and path in the folder) is already in BigQuery or has a stored result, or when a processed file of the same
+  side has the same content, so nothing is processed twice. Documents whose extraction failed are retried only when
+  **Retry documents that failed before** is ticked. One run at a time; the page shows its progress (with the LiteLLM
+  cost and tokens so far), can stop it after the files in progress, and summarises the result, including the run's
+  LiteLLM cost, input, output and reasoning tokens and calls, in total and per document. The log is
+  `output/logs/ui_ingest_<timestamp>.log`.
+- **Reading files.** Every page reads the original files from Cloud Storage only, never from local folders: page
+  images, the highlighted evidence, the reader, downloads and the assistant's page search use the document's `gs://`
+  URI or, for a document stored with another URI (such as `file:///` from a `--source local` run),
+  `<CONTRACTS_BUCKET>/<side>_data/<file name>`.
 - **Review decisions.** Corrections are written to the document and relationship tables as `MANUAL` values (which
   later runs keep), the affected contract family is relinked, and each decision is appended to `review_decisions`.
   The UI creates that table on the first decision if it does not exist. Saving is refused while a pipeline run is
-  linking the same side; try again when it has finished. *Re-extract* runs `run_pipeline.py` for the one file, which
-  needs the LiteLLM key and the file in `data/<side>`.
+  linking the same side; try again when it has finished. *Re-extract* runs `run_pipeline.py --source bucket` for the
+  one file, which needs the LiteLLM key and the file in the contracts bucket.
 - The UI's theme and the Cotality logos are in `ui/.streamlit/config.toml` and `ui/assets/`.
 
 ## What each step does
 
-1. **extract**: for every file of `data/<side>` (recursive), three model calls:
+1. **extract**: for every file of the side's folder, `<CONTRACTS_BUCKET>/<side>_data/` (or `data/<side>` with
+   `--source local`; recursive), three model calls:
    - *classification* of page 1 (or every page with `--pages all`): document type and subtype;
    - *Job Aid metadata* of the **whole document**: the contract team's prompt (`prompts/metadata_<side>.txt`, used
      verbatim) answers every Job Aid field with its value, evidence, page and confidence. `metadata` entries in
@@ -185,7 +203,8 @@ Notes:
 3. **export**: writes `output/reports/`: one CSV per table, `clients.csv` (documents and families of each client),
    `family_trees.txt` (readable contract families, grouped by client) and `summary.json`.
 
-`document_id` is a UUIDv5 of `<side>/<path relative to the input folder>`, so rerunning a file updates its rows instead
+`document_id` is a UUIDv5 of `<side>/<path relative to the side's folder>` (the same in the bucket and in a local input
+folder), so rerunning a file updates its rows instead
 of adding new ones. A file that is renamed or moved gets a new `document_id`; delete the old row in BigQuery.
 
 `prompt_version` on every row records the prompt wording, the pages read and the field set, for example
@@ -258,15 +277,14 @@ differ, `{"keys": {"<sub-field>": "<answer key>", ...}}` to compose a struct fro
 (`days_notice`, `join`, `name_title`, `percent_text`, `yes_no`; see `contract_pipeline/metadata.py`) to convert the
 value. Without an entry a field takes the answer key of its own name.
 
-## Cost and spend cap
+## Cost and spend
 
 With the metadata call, a document costs about 5 to 10 cents; a large scanned document that has to be transcribed
-costs about $1 (the 108-page Wells Fargo MSA). Every call first reserves its
-worst-case cost against the cap, and the actual cost reported by the proxy is recorded afterwards, so the cumulative
-spend never exceeds `LITELLM_BUDGET_USD` (or `--budget`). The ledger is `output/litellm_spend.json`, with one line per
-call in `output/litellm_spend_calls.jsonl`. When the cap is reached the run stops and reports it; raise the cap to
-continue. The LiteLLM key is shared: `output/key_spend_snapshots.jsonl` records the key's total spend before and after
-each run.
+costs about $1 (the 108-page Wells Fargo MSA). There is no spend cap: the cost of every call, as the proxy reports it
+(or the worst-case estimate for a request that failed without an answer), and its tokens are recorded in
+`output/litellm_spend.json` (totals) and `output/litellm_spend_calls.jsonl` (one line per call). Each run logs its
+cost, calls and tokens. The LiteLLM key is shared: `output/key_spend_snapshots.jsonl` records the key's total spend
+before and after each run.
 
 ## Outputs
 
@@ -276,9 +294,10 @@ each run.
 | `output/reports/` | `<table>.csv`, `clients.csv`, `family_trees.txt`, `summary.json`. |
 | `output/logs/run_<timestamp>.log` | Full log of each run. |
 | `output/transcripts/<sha256>.json` | Model transcriptions of scanned documents too large to attach (reused by later runs). |
-| `output/litellm_spend.json`, `litellm_spend_calls.jsonl`, `key_spend_snapshots.jsonl` | LiteLLM spend. |
-| `output/assistant_spend.json`, `assistant_spend_calls.jsonl` | The UI's AI assistant spend (capped by `ASSISTANT_BUDGET_USD`). |
+| `output/litellm_spend.json`, `litellm_spend_calls.jsonl`, `key_spend_snapshots.jsonl` | LiteLLM cost and tokens. |
+| `output/assistant_spend.json`, `assistant_spend_calls.jsonl` | The UI's AI assistant cost and tokens. |
 | `output/logs/review_rerun_<timestamp>_<id>.log` | Re-extractions started from the Human review page. |
+| `output/logs/ui_ingest_<timestamp>.log` | Processing runs started from the UI's manual upload page. |
 
 ## BigQuery objects
 

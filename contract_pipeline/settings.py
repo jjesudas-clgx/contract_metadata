@@ -21,7 +21,6 @@ DEFAULTS = {
     "litellm_api_key": "",
     "litellm_model": "gemini-3.8-flash-genaicenter-us",
     "litellm_reasoning_effort": "low",
-    "litellm_budget_usd": "50",
     "bq_project": "clgx-docintdisco-app-reg-79bd",
     "bq_dataset": "contract_metadata",
     "bq_location": "US",
@@ -30,7 +29,6 @@ DEFAULTS = {
     "output_dir": "output",
     "contracts_bucket": "",
     "assistant_model": "",
-    "assistant_budget_usd": "5",
 }
 
 
@@ -45,7 +43,6 @@ class Settings:
     litellm_api_key: str = field(repr=False)
     litellm_model: str
     reasoning_effort: str | None
-    budget_usd: float
     bq_project: str
     bq_dataset: str
     bq_location: str
@@ -53,7 +50,6 @@ class Settings:
     output_dir: Path
     contracts_bucket: str = ""
     assistant_model: str = ""
-    assistant_budget_usd: float = 5.0
 
     @classmethod
     def load(cls, env_file: str | Path | None = DEFAULT_ENV_FILE) -> Settings:
@@ -67,7 +63,6 @@ class Settings:
             litellm_api_key=values["litellm_api_key"].strip(),
             litellm_model=values["litellm_model"].strip(),
             reasoning_effort=None if effort.lower() in ("", "none") else effort,
-            budget_usd=float(values["litellm_budget_usd"]),
             bq_project=values["bq_project"].strip(),
             bq_dataset=values["bq_dataset"].strip(),
             bq_location=values["bq_location"].strip(),
@@ -75,7 +70,6 @@ class Settings:
             output_dir=_path(values["output_dir"]),
             contracts_bucket=values["contracts_bucket"].strip().rstrip("/"),
             assistant_model=values["assistant_model"].strip() or values["litellm_model"].strip(),
-            assistant_budget_usd=float(values["assistant_budget_usd"]),
         )
 
     @property
@@ -101,5 +95,5 @@ class Settings:
 
     @property
     def assistant_ledger_path(self) -> Path:
-        """Spend of the UI's AI assistant, capped by assistant_budget_usd separately from the pipeline's budget."""
+        """Spend of the UI's AI assistant, recorded separately from the pipeline's."""
         return self.output_dir / "assistant_spend.json"

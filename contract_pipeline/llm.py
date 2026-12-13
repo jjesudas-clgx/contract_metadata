@@ -1,12 +1,11 @@
-"""LLM access through the Cotality LiteLLM proxy (OpenAI-compatible /v1/chat/completions), with a hard spend cap.
+"""LLM access through the Cotality LiteLLM proxy (OpenAI-compatible /v1/chat/completions), with a spend ledger.
 
 LiteLLMClient implements LLMClient (classify / extract / extract_metadata). Prompts come from prompts.py and
 metadata.py, response schemas from schema.py (Gemini format, converted to JSON Schema for response_format). Scanned
 pages are sent as the PDF itself so the model reads the page images; a scanned document too large to attach even
 re-rendered (the gateway drops requests over ~8 MB) is first transcribed in chunks of pages, and the metadata call
-reads the transcription (cached in output/transcripts). BudgetLedger reserves the worst-case cost of every call
-before it is sent and settles it with the proxy's x-litellm-response-cost afterwards, so the cumulative spend (kept
-in a JSON file across runs) never exceeds the cap.
+reads the transcription (cached in output/transcripts). SpendLedger records the cost (as the proxy's
+x-litellm-response-cost reports it) and the tokens of every call in a JSON file kept across runs.
 """
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
@@ -39,7 +38,7 @@ log = logging.getLogger(__name__)
 
 PRICE_IN, PRICE_OUT = 1.5e-6, 7.5e-6  # $/token from the proxy's /v1/model/info; used when the cost header is missing
 PDF_PAGE_TOKENS = 1500  # generous input-token estimate for one attached PDF page (image + text layer)
-METADATA_OUTPUT_TOKENS = 65536  # worst-case output (incl. thinking) of a metadata call, for the budget reservation
+METADATA_OUTPUT_TOKENS = 65536  # worst-case output (incl. thinking) of a metadata call, for its cost estimate
 METADATA_TIMEOUT = 900  # seconds: the metadata call reads whole documents (up to ~100 pages)
 RETRY_STATUS = (408, 429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 5
@@ -62,42 +61,98 @@ class LLMClient(Protocol):
     def extract_metadata(self, cfg: SideConfig, doc: ParsedDocument) -> dict: ...
 
 
-class BudgetExceeded(RuntimeError):
-    """The next call could take the cumulative spend over the cap."""
+TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "reasoning_tokens")
 
 
-class BudgetLedger:
-    """Thread-safe, persistent spend ledger with a hard cap (USD). Every call is also appended to <name>_calls.jsonl."""
+@dataclass(frozen=True)
+class Usage:
+    """LiteLLM consumption: cost (USD), calls (retries included) and tokens. reasoning_tokens are part of
+    completion_tokens."""
+    cost_usd: float = 0.0
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
 
-    def __init__(self, path: str | Path, cap_usd: float):
+    @classmethod
+    def of_call(cls, cost: float, record: dict) -> Usage:
+        return cls(cost, 1, *(int(record.get(name) or 0) for name in TOKEN_FIELDS))
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(*(a + b for a, b in zip(astuple(self), astuple(other))))
+
+    def __sub__(self, other: Usage) -> Usage:
+        return Usage(*(a - b for a, b in zip(astuple(self), astuple(other))))
+
+    def __str__(self) -> str:
+        return (f"${self.cost_usd:.4f}, {self.calls:,} call{'' if self.calls == 1 else 's'}, "
+                f"{self.prompt_tokens:,} input + {self.completion_tokens:,} output tokens "
+                f"({self.reasoning_tokens:,} reasoning)")
+
+
+class SpendLedger:
+    """Thread-safe, persistent ledger of the LiteLLM cost (USD), calls and tokens. Every call is also appended to
+    <name>_calls.jsonl. by_file: the usage of the calls this instance recorded, per document file name."""
+
+    def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.log_path = self.path.with_name(self.path.stem + "_calls.jsonl")
-        self.cap = float(cap_usd)
         self._lock = threading.Lock()
-        self._reserved = 0.0
         data = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
-        self.spent = float(data.get("spent_usd", 0.0))
-        self.calls = int(data.get("calls", 0))
+        tokens = ([int(data.get(name) or 0) for name in TOKEN_FIELDS] if "prompt_tokens" in data
+                  else self._logged_tokens())
+        self.total = Usage(float(data.get("spent_usd", 0.0)), int(data.get("calls", 0)), *tokens)
+        self.by_file: dict[str, Usage] = {}
 
-    def reserve(self, estimate: float) -> None:
-        with self._lock:
-            if self.spent + self._reserved + estimate > self.cap:
-                raise BudgetExceeded(f"budget cap ${self.cap:.2f} reached: spent ${self.spent:.4f}, in flight "
-                                     f"${self._reserved:.4f}, next call needs up to ${estimate:.4f}")
-            self._reserved += estimate
+    @property
+    def spent(self) -> float:
+        return self.total.cost_usd
 
-    def settle(self, estimate: float, cost: float, record: dict) -> None:
+    @property
+    def calls(self) -> int:
+        return self.total.calls
+
+    def _logged_tokens(self) -> list[int]:
+        """The tokens of the calls in the log, for a ledger written before tokens were counted."""
+        tokens = dict.fromkeys(TOKEN_FIELDS, 0)
+        if self.log_path.exists():
+            with open(self.log_path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    for name in TOKEN_FIELDS:
+                        tokens[name] += int(rec.get(name) or 0)
+        return list(tokens.values())
+
+    def record(self, cost: float, record: dict) -> None:
+        call = Usage.of_call(cost, record)
         with self._lock:
-            self._reserved -= estimate
-            self.spent += cost
-            self.calls += 1
+            self.total += call
+            if record.get("file_name"):
+                self.by_file[record["file_name"]] = self.by_file.get(record["file_name"], Usage()) + call
+            total = self.total
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"cap_usd": self.cap, "spent_usd": round(self.spent, 6), "calls": self.calls,
-                                       "updated_at": datetime.now(timezone.utc).isoformat()}, indent=1), encoding="utf-8")
+            tmp.write_text(json.dumps({"spent_usd": round(total.cost_usd, 6), "calls": total.calls,
+                                       **{name: getattr(total, name) for name in TOKEN_FIELDS},
+                                       "updated_at": datetime.now(timezone.utc).isoformat()}, indent=1),
+                           encoding="utf-8")
             os.replace(tmp, self.path)
             with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({**record, "cost_usd": round(cost, 6), "spent_usd": round(self.spent, 6)}) + "\n")
+                fh.write(json.dumps({**record, "cost_usd": round(cost, 6), "spent_usd": round(total.cost_usd, 6)})
+                         + "\n")
+
+    def take_files(self) -> dict[str, Usage]:
+        """The usage per file name recorded since the last take (or since the ledger was opened); starts anew."""
+        with self._lock:
+            files, self.by_file = self.by_file, {}
+        return files
 
 
 def shrink_scanned_pdf(pdf_bytes: bytes, max_bytes: int = MAX_ATTACH_BYTES) -> bytes:
@@ -180,7 +235,7 @@ class LiteLLMClient:
     metadata call when the run extracts every field. transcript_dir caches transcriptions of scanned documents too
     large to attach (None: no cache)."""
 
-    def __init__(self, api_base: str, api_key: str, ledger: BudgetLedger, *, model: str,
+    def __init__(self, api_base: str, api_key: str, ledger: SpendLedger, *, model: str,
                  reasoning_effort: str | None = "low", timeout: int = 240, transcript_dir: str | Path | None = None):
         self.api_base = api_base.rstrip("/")
         self.url = self.api_base + "/v1/chat/completions"
@@ -295,8 +350,8 @@ class LiteLLMClient:
 
     def _call(self, kind: str, prompt: str, doc: ParsedDocument, response_format: dict, max_tokens: int, *,
               system: str | None = None, params: dict | None = None, timeout: int | None = None) -> dict:
-        """One chat completion. max_tokens is the worst-case output for the budget reservation; params (e.g.
-        max_tokens, reasoning_effort, temperature) go into the request body as given."""
+        """One chat completion. max_tokens is the worst-case output, for the cost recorded when the proxy doesn't
+        answer; params (e.g. max_tokens, reasoning_effort, temperature) go into the request body as given."""
         content = []
         attach = bool(doc.ocr_needed and doc.pdf_bytes)
         pdf = doc.pdf_bytes if attach else None
@@ -313,7 +368,6 @@ class LiteLLMClient:
         estimate = est_tokens_in * PRICE_IN + max_tokens * PRICE_OUT
         masked = False
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            self.ledger.reserve(estimate)
             rec = {"at": datetime.now(timezone.utc).isoformat(), "file_name": doc.file_name, "call": kind,
                    "attempt": attempt, "pdf_attached": attach}
             if attach:
@@ -323,7 +377,7 @@ class LiteLLMClient:
                 resp = self._session().post(self.url, json=body, timeout=timeout or self.timeout)
             except requests.RequestException as exc:
                 # the proxy may still have run the request: count the worst case
-                self.ledger.settle(estimate, estimate, {**rec, "error": type(exc).__name__, "cost_source": "estimate"})
+                self.ledger.record(estimate, {**rec, "error": type(exc).__name__, "cost_source": "estimate"})
                 if attempt == MAX_ATTEMPTS:
                     raise RuntimeError(f"LiteLLM request failed: {type(exc).__name__}: {exc}") from exc
                 log.warning("%s %s: %s, retrying (%d/%d)", kind, doc.file_name, type(exc).__name__, attempt, MAX_ATTEMPTS)
@@ -343,7 +397,7 @@ class LiteLLMClient:
                        reasoning_tokens=details.get("reasoning_tokens"), cost_source=source,
                        key_spend=resp.headers.get("x-litellm-key-spend"))
             if resp.status_code != 200 or not isinstance(data, dict):
-                self.ledger.settle(estimate, cost, {**rec, "error": (resp.text or "")[:300]})
+                self.ledger.record(cost, {**rec, "error": (resp.text or "")[:300]})
                 flagged = _armor_info_types(data) if resp.status_code == 400 and not masked else []
                 if flagged and attempt < MAX_ATTEMPTS:
                     masked = True
@@ -366,11 +420,11 @@ class LiteLLMClient:
             try:
                 parsed = _parse_json(text)
             except ValueError as exc:
-                self.ledger.settle(estimate, cost, {**rec, "error": f"invalid JSON: {exc}"})
+                self.ledger.record(cost, {**rec, "error": f"invalid JSON: {exc}"})
                 if attempt < MAX_ATTEMPTS:
                     continue
                 raise RuntimeError(f"invalid JSON from model (finish_reason={choice.get('finish_reason')})") from exc
-            self.ledger.settle(estimate, cost, rec)
+            self.ledger.record(cost, rec)
             return parsed
         raise RuntimeError("unreachable")
 

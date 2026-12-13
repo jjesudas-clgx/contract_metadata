@@ -19,7 +19,7 @@ from statistics import mean
 from . import PIPELINE_VERSION
 from .clients import CLIENT_NAME_SOURCES
 from .config import SideConfig
-from .llm import BudgetExceeded, LLMClient
+from .llm import LLMClient
 from .metadata import map_answer
 from .normalize import (coerce, counterparty_aliases, counterparty_key, is_empty, is_own_entity, legal_name_key,
                         normalize_currency, normalize_payment_terms, to_date, to_int, to_str, verify_quote)
@@ -192,8 +192,7 @@ def process_document(cfg: SideConfig, data: bytes, file_name: str, *, llm: LLMCl
                      ) -> tuple[dict, ParsedDocument | None]:
     """Returns (row, parsed document). data is the whole original file; first_page_only makes the classification
     and extraction calls read only its page 1 (the metadata call always reads every page).
-    An unparseable file or a failed LLM call (e.g. a guardrail block) gives a FAILED row with the reason;
-    BudgetExceeded propagates so the caller can stop the run."""
+    An unparseable file or a failed LLM call (e.g. a guardrail block) gives a FAILED row with the reason."""
     now = now or utcnow()
     common = dict(source_uri=source_uri, uploaded_at=uploaded_at, llm=llm, first_page_only=first_page_only, now=now)
     try:
@@ -204,8 +203,6 @@ def process_document(cfg: SideConfig, data: bytes, file_name: str, *, llm: LLMCl
     try:
         row = _extract(cfg, data, file_name, doc, llm, full=full, source_uri=source_uri, uploaded_at=uploaded_at,
                        first_page_only=first_page_only, now=now)
-    except BudgetExceeded:
-        raise
     except Exception as exc:
         row = failed_row(cfg, data, file_name, f"llm: {exc}", **common)
         row.update(file_type=doc.file_type, page_count=doc.total_pages)

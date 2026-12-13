@@ -11,7 +11,9 @@ from __future__ import annotations
 import logging
 import threading
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,13 +21,25 @@ from .clients import ClientRegistry, client_rows
 from .config import ALL_FIELDS, SideConfig
 from .extractor import document_uuid, process_document, utcnow
 from .linker import fingerprint, run_linker
-from .llm import BudgetExceeded, LiteLLMClient
+from .llm import LiteLLMClient
 from .prompts import field_set_of, prompt_version
 from .store import BigQueryTableStore, LocalResultStore
 
 log = logging.getLogger(__name__)
 
 SUFFIXES = {".pdf", ".docx", ".doc"}
+
+
+@dataclass(frozen=True)
+class SourceFile:
+    """A contract file to extract. name: its path relative to the side's folder, which sets its document_id; uri: where
+    it is (file:/// or gs://), stored as gcs_uri; read: returns its bytes; md5: base64 MD5 of the content, if known."""
+    name: str
+    uri: str
+    uploaded_at: str | None
+    read: Callable[[], bytes] = field(repr=False, compare=False)
+    size: int | None = None
+    md5: str | None = None
 
 
 def input_files(root: Path, only: str | None = None, limit: int | None = None) -> list[Path]:
@@ -38,6 +52,17 @@ def input_files(root: Path, only: str | None = None, limit: int | None = None) -
     return paths[:limit] if limit else paths
 
 
+def local_files(root: Path, only: str | None = None, limit: int | None = None) -> list[SourceFile]:
+    """input_files() as SourceFiles."""
+    files = []
+    for path in input_files(root, only, limit):
+        stat = path.stat()
+        files.append(SourceFile(path.relative_to(root).as_posix(), path.resolve().as_uri(),
+                                datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), path.read_bytes,
+                                stat.st_size))
+    return files
+
+
 def is_up_to_date(prev: dict | None, field_set: str, first_page_only: bool) -> bool:
     """A stored successful result made with the current prompts and pages, for this or the full field set."""
     if not prev or prev.get("processing_status") != "SUCCESS":
@@ -46,46 +71,40 @@ def is_up_to_date(prev: dict | None, field_set: str, first_page_only: bool) -> b
                                           prompt_version(ALL_FIELDS, first_page_only)}
 
 
-def _extract_one(cfg: SideConfig, input_dir: Path, path: Path, results: LocalResultStore, llm: LiteLLMClient,
+def _extract_one(cfg: SideConfig, file: SourceFile, results: LocalResultStore, llm: LiteLLMClient,
                  first_page_only: bool, force: bool) -> tuple[str, dict]:
-    rel = path.relative_to(input_dir).as_posix()
-    prev = results.get(cfg.side, document_uuid(cfg.side, rel))
+    prev = results.get(cfg.side, document_uuid(cfg.side, file.name))
     if not force and is_up_to_date(prev, cfg.field_set, first_page_only):
         return "skipped", prev
-    data = path.read_bytes()
-    uploaded = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
-    row, _ = process_document(cfg, data, rel, llm=llm, source_uri=path.resolve().as_uri(), uploaded_at=uploaded,
+    row, _ = process_document(cfg, file.read(), file.name, llm=llm, source_uri=file.uri, uploaded_at=file.uploaded_at,
                               first_page_only=first_page_only)
     results.put_pending(cfg.side, row)
     return row["processing_status"], row
 
 
-def extract_side(cfg: SideConfig, input_dir: Path, results: LocalResultStore, llm: LiteLLMClient, *,
-                 first_page_only: bool = True, only: str | None = None, limit: int | None = None, workers: int = 4,
-                 force: bool = False) -> Counter:
-    """Extract every input file of the side. Returns counts per status: SUCCESS, FAILED (stored as a FAILED row),
-    skipped, error (not stored, see the log), budget_stop and not_started (the budget cap stopped the run)."""
-    paths = input_files(input_dir, only, limit)
-    stop = threading.Event()
+def extract_files(cfg: SideConfig, files: list[SourceFile], results: LocalResultStore, llm: LiteLLMClient, *,
+                  source: str, first_page_only: bool = True, workers: int = 4, force: bool = False,
+                  cancel: threading.Event | None = None,
+                  on_file: Callable[[SourceFile, str, dict], None] | None = None) -> Counter:
+    """Extract the side's files (source: where they are, for the log). Returns counts per status: SUCCESS, FAILED
+    (stored as a FAILED row), skipped, error (not stored, see the log) and cancelled: files not started because
+    ``cancel`` was set. on_file(file, status, row) is called as each file ends."""
     counts: Counter = Counter()
-    log.info("extract %s: %d files in %s (%s, field set %r), %d workers; budget $%.2f, spent so far $%.4f",
-             cfg.side, len(paths), input_dir, "first page" if first_page_only else "all pages", cfg.field_set, workers,
-             llm.ledger.cap, llm.ledger.spent)
+    log.info("extract %s: %d files in %s (%s, field set %r), %d workers; spent so far $%.4f",
+             cfg.side, len(files), source, "first page" if first_page_only else "all pages", cfg.field_set, workers,
+             llm.ledger.spent)
 
-    def work(path: Path) -> tuple[str, dict | None]:
-        if stop.is_set():
-            return "not_started", None
+    def work(file: SourceFile) -> tuple[str, dict | None]:
+        if cancel is not None and cancel.is_set():
+            return "cancelled", None
         try:
-            return _extract_one(cfg, input_dir, path, results, llm, first_page_only, force)
-        except BudgetExceeded as exc:
-            stop.set()
-            return "budget_stop", {"error_message": str(exc)}
+            return _extract_one(cfg, file, results, llm, first_page_only, force)
         except Exception as exc:  # e.g. an unreadable file: keep going with the other files
-            log.exception("extract %s: %s", cfg.side, path)
+            log.exception("extract %s: %s", cfg.side, file.name)
             return "error", {"error_message": f"{type(exc).__name__}: {exc}"}
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(work, p): p for p in paths}
+        futures = {pool.submit(work, f): f for f in files}
         for fut in as_completed(futures):
             status, row = fut.result()
             counts[status] += 1
@@ -95,9 +114,10 @@ def extract_side(cfg: SideConfig, input_dir: Path, results: LocalResultStore, ll
                           f"cites={len(row.get('cited_references') or [])}")
             else:
                 detail = (row.get("error_message") or "")[:160]
-            log.info("%-11s $%8.4f  %s  %s", status, llm.ledger.spent, detail,
-                     futures[fut].relative_to(input_dir).as_posix())
-    log.info("extract %s done: %s; spent $%.4f of $%.2f", cfg.side, dict(counts), llm.ledger.spent, llm.ledger.cap)
+            log.info("%-11s $%8.4f  %s  %s", status, llm.ledger.spent, detail, futures[fut].name)
+            if on_file is not None:
+                on_file(futures[fut], status, row)
+    log.info("extract %s done: %s; spent $%.4f in total", cfg.side, dict(counts), llm.ledger.spent)
     return counts
 
 

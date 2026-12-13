@@ -1,25 +1,27 @@
-"""The contract files behind the metadata: where each file is, its pages as images with the evidence highlighted, its
-text, and the contracts bucket that new files are uploaded to.
+"""The contract files behind the metadata: where each file is in Cloud Storage, its pages as images with the evidence
+highlighted, its text, and the contracts bucket that new files are uploaded to.
 
-Files are read from the side's input folder (``SELLER_INPUT_DIR`` / ``VENDOR_INPUT_DIR``), from the ``file:///`` URI
-the pipeline stored, or from Cloud Storage when the URI is ``gs://``.
+Files are read only from Cloud Storage: at the document's gs:// URI or, for a document whose stored URI is not gs://
+(such as a file:/// URI from a run over local folders), at its place in the contracts bucket (CONTRACTS_BUCKET):
+<location>/<side>_data/<file name>.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import re
 import unicodedata
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import urlparse
-from urllib.request import url2pathname
 
 import pandas as pd
 import streamlit as st
 
 from core import data
 from contract_pipeline import parse  # noqa: E402 - core.data puts the project root on sys.path
+from contract_pipeline.ingest import Bucket  # noqa: E402
 from contract_pipeline.store import google_credentials  # noqa: E402
 
 PAGE_SCALE = 1.5  # ~108 dpi: sharp in half the page width
@@ -54,31 +56,45 @@ class FileRef:
         return PurePosixPath(self.name).suffix.lower().lstrip(".")
 
 
-def local_path(ref: FileRef) -> Path | None:
-    """The file on this machine: in the side's input folder, or where a file:/// URI points."""
-    candidates = []
-    folder = data.settings().input_dirs.get(ref.side)
-    if folder and ref.file_name:
-        candidates.append(Path(folder).joinpath(*PurePosixPath(ref.file_name.replace("\\", "/")).parts))
-    if ref.uri and ref.uri.startswith("file:"):
-        candidates.append(Path(url2pathname(urlparse(ref.uri).path)))
-    return next((p for p in candidates if p.is_file()), None)
+def gcs_uri(ref: FileRef) -> str | None:
+    """Where the file is in Cloud Storage: its gs:// URI, else its place in the contracts bucket; None without either."""
+    if ref.uri and ref.uri.startswith("gs://"):
+        return ref.uri
+    target = bucket()
+    name = ref.file_name.replace("\\", "/").strip("/")
+    return target.uri(ref.side, name) if target and name else None
 
 
 def available(ref: FileRef) -> bool:
-    return local_path(ref) is not None or bool(ref.uri and ref.uri.startswith("gs://"))
+    return gcs_uri(ref) is not None
+
+
+def missing_note(ref: FileRef) -> str:
+    """Why the file can't be shown, after file_bytes() found nothing."""
+    uri = gcs_uri(ref)
+    if uri:
+        return f"The original file is not in Cloud Storage at `{uri}`."
+    return ("The original file's Cloud Storage location is not known: set `CONTRACTS_BUCKET` in the project's `.env` "
+            "file to the bucket that holds the contracts.")
 
 
 @st.cache_data(ttl="1h", max_entries=24, show_spinner=False)
+def _download(uri: str) -> bytes:
+    bucket_name, _, name = uri[5:].partition("/")
+    return _storage().bucket(bucket_name).blob(name).download_as_bytes()
+
+
 def file_bytes(ref: FileRef) -> bytes | None:
-    """The original file, or None when it is neither on this machine nor in Cloud Storage."""
-    path = local_path(ref)
-    if path:
-        return path.read_bytes()
-    if ref.uri and ref.uri.startswith("gs://"):
-        bucket, _, name = ref.uri[5:].partition("/")
-        return _storage().bucket(bucket).blob(name).download_as_bytes()
-    return None
+    """The original file from Cloud Storage, or None when it has no Cloud Storage location or is not there."""
+    from google.api_core.exceptions import NotFound
+
+    uri = gcs_uri(ref)
+    if not uri:
+        return None
+    try:
+        return _download(uri)
+    except NotFound:  # not cached, so a file uploaded later is found
+        return None
 
 
 def _pdf(ref: FileRef) -> bytes | None:
@@ -207,32 +223,9 @@ def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float 
 
 
 # ------------------------------------------------------------------ contracts bucket
-_BUCKET = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,220}[a-z0-9])(?:/(.*))?")
-
-
-@dataclass(frozen=True)
-class Bucket:
-    name: str
-    prefix: str  # '' or 'folder/' : files go to <prefix><side>/<file name>
-
-    def object_name(self, side: str, file_name: str) -> str:
-        return f"{self.prefix}{side}/{file_name}"
-
-    def uri(self, side: str, file_name: str) -> str:
-        return f"gs://{self.name}/{self.object_name(side, file_name)}"
-
-    @property
-    def location(self) -> str:
-        return f"gs://{self.name}/{self.prefix}"
-
-
 def bucket() -> Bucket | None:
     """The contracts bucket from CONTRACTS_BUCKET (gs://bucket or gs://bucket/folder), or None when it is unset."""
-    found = _BUCKET.fullmatch(data.settings().contracts_bucket or "")
-    if not found:
-        return None
-    prefix = (found.group(2) or "").strip("/")
-    return Bucket(found.group(1), f"{prefix}/" if prefix else "")
+    return Bucket.parse(data.settings().contracts_bucket)
 
 
 @st.cache_resource(ttl="45m", show_spinner=False)
@@ -248,8 +241,19 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^\w.\- ()&]+", "_", base).strip(" .") or "document"
 
 
+def safe_path(name: str) -> str:
+    """A relative file path with its folders kept, each part made safe as by safe_name; '' when no part is left."""
+    parts = [part for part in name.replace("\\", "/").split("/") if part.strip(" .")]
+    return "/".join(safe_name(part) for part in parts)
+
+
+def content_md5(payload: bytes) -> str:
+    """The base64 MD5 of a file's content, as Cloud Storage reports it for an object."""
+    return base64.b64encode(hashlib.md5(payload).digest()).decode("ascii")
+
+
 def upload(target: Bucket, side: str, name: str, payload: bytes, *, replace: bool = False) -> str:
-    """Upload a file to <bucket>/<prefix><side>/<name>; returns its gs:// URI. Without ``replace`` an existing object
+    """Upload a file to <bucket>/<prefix><side>_data/<name>; returns its gs:// URI. Without ``replace`` an existing object
     of the same name raises google.api_core.exceptions.PreconditionFailed."""
     kind = parse.file_kind(payload, name)
     blob = _storage().bucket(target.name).blob(target.object_name(side, name))
@@ -261,16 +265,16 @@ def upload(target: Bucket, side: str, name: str, payload: bytes, *, replace: boo
 
 @st.cache_data(ttl="2m", show_spinner=False)
 def bucket_files(target: Bucket) -> pd.DataFrame:
-    """Every contract file in the bucket: side, relative file name, gs:// URI, size and upload time."""
+    """Every contract file in the bucket: side, relative file name, gs:// URI, size, upload time and content MD5."""
     rows = []
     for side in data.SIDES:
-        prefix = f"{target.prefix}{side}/"
+        prefix = target.folder(side)
         for blob in _storage().list_blobs(target.name, prefix=prefix):
             if blob.name.endswith("/"):
                 continue
             rows.append({"side": side, "file_name": blob.name[len(prefix):], "uri": f"gs://{target.name}/{blob.name}",
-                         "size": blob.size, "uploaded_at": blob.updated})
-    frame = pd.DataFrame(rows, columns=["side", "file_name", "uri", "size", "uploaded_at"])
+                         "size": blob.size, "uploaded_at": blob.updated, "md5": blob.md5_hash})
+    frame = pd.DataFrame(rows, columns=["side", "file_name", "uri", "size", "uploaded_at", "md5"])
     frame["uploaded_at"] = pd.to_datetime(frame["uploaded_at"], utc=True)
     return frame
 
