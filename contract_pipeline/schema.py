@@ -44,11 +44,13 @@ def _common_head(counterparty_source: str, party: str) -> list[dict]:
             "a reviewer's MANUAL client or parent link can break this (a MANUAL parent of another client is flagged for "
             "review). NULL when neither the document nor its family names a client."),
         col("client_name", "STRING", "The client's legal name exactly as the document writes it, from the parties clause "
-            "of the first paragraph, otherwise from the opening block of page 1 (see client_name_source). Never taken "
-            "from signature blocks, notice addresses, later pages or the folder. NULL when neither names the client."),
+            "of its introduction (the first paragraph: on page 1, or on a later page after a cover page or e-signature "
+            "certificate), otherwise from the opening block of page 1 (see client_name_source). Never taken from "
+            "signature blocks, notice addresses, pages after the introduction or the folder. NULL when neither names "
+            "the client."),
         col("client_name_source", "STRING", "Where client_name was found: PARTIES_CLAUSE (the parties clause of the "
-            "first paragraph) | OPENING_BLOCK (letterhead, company name or a labelled field such as 'Customer:' at the "
-            "top of page 1; used when the first paragraph has no parties clause or names the client only by role) | "
+            "introduction) | OPENING_BLOCK (letterhead, company name or a labelled field such as 'Customer:' at the "
+            "top of page 1; used when the introduction has no parties clause or names the client only by role) | "
             "NULL (no name)."),
         col("client_match", "STRING", "How client_id was set: REGISTRY (client_name, or a former or d/b/a name it states, "
             "matches a client in config/clients.json) | AUTO (an unregistered name: the pipeline created the client) | "
@@ -60,7 +62,7 @@ def _common_head(counterparty_source: str, party: str) -> list[dict]:
         col("file_size_bytes", "INT64", "Size of the uploaded file in bytes."),
         col("page_count", "INT64", "Pages of the original file (a legacy .doc is converted to PDF first). A .docx counts "
             "as 1 page because Word files have no fixed pages. First-page runs (prompt_version '*-first-page-*') read "
-            "only page 1."),
+            "page 1 only, or from v4 up to the introduction when it starts on a later page (e.g. after a cover page)."),
         col("ocr_used", "BOOL", "True when one or more pages had no text layer and Gemini read the page images (or a "
             "Gemini transcription of them, for scans too large to attach)."),
         col("uploaded_at", "TIMESTAMP", "Last-modified time of the original file."),
@@ -122,7 +124,7 @@ def _tail_cols() -> list[dict]:
         col("pipeline_version", "STRING", "Version of the pipeline code that produced the row."),
         col("model_name", "STRING", "Gemini models used: <classification model>+<extraction model>."),
         col("prompt_version", "STRING", "Version of the classification, extraction and Job Aid metadata prompts, the "
-            "pages read and the field set, e.g. v3-first-page-all."),
+            "pages read and the field set, e.g. v5-first-page-all."),
         col("processing_status", "STRING", "SUCCESS | FAILED"),
         col("error_message", "STRING", "Why processing failed (processing_status = FAILED); NULL otherwise."),
         col("extracted_at", "TIMESTAMP", "When stage 1 classified and extracted the file."),
@@ -168,8 +170,8 @@ def relationship_columns() -> list[dict]:
         col("from_document_id", "STRING", "The document that has the relationship (the amendment, SOW, draft, ...).", "REQUIRED"),
         col("from_file_name", "STRING", "file_name of the from-document."),
         col("from_document_type", "STRING", "document_type of the from-document."),
-        col("relationship", "STRING", "from --relationship--> to: AMENDS | AMENDS_AND_RESTATES | RENEWS | ADDENDUM_TO | "
-            "ISSUED_UNDER | VERSION_OF | RELATED_TO"),
+        col("relationship", "STRING", "from --relationship--> to: AMENDS | AMENDS_AND_RESTATES | RENEWS | TERMINATES | "
+            "ADDENDUM_TO | ISSUED_UNDER | VERSION_OF | RELATED_TO"),
         col("to_document_id", "STRING", "The related document. NULL when the cited agreement has not been uploaded (UNMATCHED)."),
         col("to_file_name", "STRING", "file_name of the to-document (copied in, so most questions need no join)."),
         col("to_document_type", "STRING", "document_type of the to-document."),
@@ -212,7 +214,7 @@ def hierarchy_columns() -> list[dict]:
         col("parent_document_id", "STRING", "Immediate parent: to_document_id of this document's is_parent_link row in "
             "document_relationships. NULL for a root or standalone document."),
         col("parent_relationship", "STRING", "This document --relationship--> parent: AMENDS | AMENDS_AND_RESTATES | "
-            "RENEWS | ADDENDUM_TO | ISSUED_UNDER | VERSION_OF"),
+            "RENEWS | TERMINATES | ADDENDUM_TO | ISSUED_UNDER | VERSION_OF"),
         col("depth", "INT64", "0 = root or standalone, 1 = child of the root, 2 = grandchild, ..."),
         col("ancestor_document_ids", "STRING", "Root-first path from the root down to the parent (the document itself "
             "excluded). Descendants of X: WHERE X IN UNNEST(ancestor_document_ids).", "REPEATED"),

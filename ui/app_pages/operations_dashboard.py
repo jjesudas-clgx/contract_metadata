@@ -63,7 +63,9 @@ def kpi_row(docs: pd.DataFrame, tz: str) -> None:
             chart_type="bar",
             icon=":material/pending_actions:",
             help="Documents flagged for a person to check: a missing or low-confidence field, an unidentified "
-                 "client or a parent agreement that could not be linked. The chart shows new flags by upload time.",
+                 f"client or a wrong document type. Not counted: {k.parent_only:,} document"
+                 f"{'s' if k.parent_only != 1 else ''} whose only issue is a parent agreement that is missing or "
+                 "uncertain (still listed in Human review). The chart shows new flags by upload time.",
             border=True,
             height=KPI_HEIGHT,
         )
@@ -82,15 +84,31 @@ def kpi_row(docs: pd.DataFrame, tz: str) -> None:
             height=KPI_HEIGHT,
         )
         st.metric(
-            "Avg extraction confidence",
-            f"{k.avg_confidence:.1%}" if k.avg_confidence is not None else "—",
-            f"{k.high_confidence:.0%} at 90% or more" if k.high_confidence is not None else None,
+            "Avg classification confidence",
+            f"{k.avg_classification:.1%}" if k.avg_classification is not None else "—",
+            f"{k.high_classification:.0%} at 90% or more" if k.high_classification is not None else None,
             delta_color="off",
             delta_arrow="off",
-            chart_data=trends["confidence"],
+            chart_data=trends["classification"],
+            chart_type="line",
+            icon=":material/category:",
+            help="How sure the model was of each document's type (MSA, amendment, SOW, NDA ...), averaged across "
+                 "classified documents. Below 80% sends a document to review. The chart shows the running average "
+                 "by upload time.",
+            border=True,
+            height=KPI_HEIGHT,
+        )
+        st.metric(
+            "Avg extraction confidence",
+            f"{k.avg_extraction:.1%}" if k.avg_extraction is not None else "—",
+            f"{k.high_extraction:.0%} at 90% or more" if k.high_extraction is not None else None,
+            delta_color="off",
+            delta_arrow="off",
+            chart_data=trends["extraction"],
             chart_type="line",
             icon=":material/verified:",
-            help="The model's mean confidence in the metadata it extracted, across processed documents. The chart "
+            help="How sure the model was of the values it read from each document (dates, parties, fees ...), "
+                 "averaged across processed documents. A value below 70% sends its document to review. The chart "
                  "shows the running average by upload time.",
             border=True,
             height=KPI_HEIGHT,
@@ -178,7 +196,7 @@ def client_section(docs: pd.DataFrame) -> None:
     with table_col.container(border=True, height="stretch"):
         controls = card_header(
             "Client portfolio",
-            "Documents, contract families and open reviews per client · Explore opens the knowledge graph",
+            "Documents, contract families and open reviews per client · Explore opens Contract relationships",
         )
         if chosen:
             controls.badge(md(chosen), icon=":material/filter_alt:", color="primary")
@@ -189,7 +207,7 @@ def client_section(docs: pd.DataFrame) -> None:
             column_config={
                 "explore": st.column_config.ButtonColumn(
                     "", type="tertiary", key="portfolio_click", pinned=True, width=82,
-                    help="Open this client's contracts in the knowledge graph"),
+                    help="Open this client's contracts in Contract relationships"),
                 "short_name": st.column_config.TextColumn("Client", width=176),
                 "sides": st.column_config.MultiselectColumn(
                     "Contracts", options=list(charts.SIDE_COLORS), color=list(charts.SIDE_COLORS.values()),

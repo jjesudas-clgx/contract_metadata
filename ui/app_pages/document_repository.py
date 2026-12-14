@@ -1,8 +1,10 @@
 """Document repository: every contract file with its extracted metadata, version and links, and the uploads that are
-waiting for the pipeline."""
+waiting for the pipeline. Selecting a document lists every Job Aid field extracted from it, with where each value was
+found, the model's confidence and the quote."""
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import date
 from pathlib import PurePosixPath
 from typing import Any
@@ -10,7 +12,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core import charts, components, data, documents
+from core import charts, components, data, documents, review
 from core.components import card_header, date_text, facts, md
 
 ROW = [0.76, 0.24]
@@ -18,7 +20,7 @@ ROW = [0.76, 0.24]
 WIDTHS = {"document": 170, "type": 100, "side": 72, "client": 100, "date": 84, "version": 60, "confidence": 86,
           "status": 100, "linked": 56}
 TABLE_HEIGHT = 702
-PREVIEW_HEIGHT = 560
+PREVIEW_HEIGHT = 530
 READER_HEIGHT = 680
 PREVIEW_SCALE = 0.6
 PREVIEW_WIDTH = 210
@@ -49,6 +51,25 @@ READER_PAGE = "repo_reader_page"
 UPLOAD_NONCE = "repo_upload_nonce"
 UPLOAD_RESULT = "repo_upload_result"
 QUEUE_COLUMNS = ["side", "file_name", "uri", "size", "uploaded_at"]
+METADATA_LOADING_HEIGHT = 620
+LINE_ITEMS_HEIGHT = 320
+QUOTE_CHARS = 200
+PARENT_CHARS = 60
+SHOW_ALL, SHOW_FOUND, SHOW_MISSING = "All fields", "With a value", "Without a value"
+NUMBER_TYPES = ("number", "integer")
+NOT_EXTRACTED = "NOT_EXTRACTED"  # outside the field set the document was read with
+# Where a value came from (field_provenance.source); DOCUMENT and INHERITED also name the page and the document
+SOURCE_TEXT = {
+    "MANUAL": ":blue[:material/person:] Set by a reviewer",
+    "DEFAULT": "Default value: not stated in the file",
+    "CLASSIFICATION": "Follows the document type",
+}
+EMPTY_TEXT = {"NOT_APPLICABLE": "Not applicable to this document type", NOT_EXTRACTED: "Not extracted"}
+SOURCE_LABELS = {"DOCUMENT": "This document", "INHERITED": "Parent agreement", "MANUAL": "Reviewer",
+                 "DEFAULT": "Default", "CLASSIFICATION": "Document type", "NOT_FOUND": "Not found",
+                 "NOT_APPLICABLE": "Not applicable", NOT_EXTRACTED: "Not extracted"}
+SUBFIELD_LABELS = {"acv": "ACV", "tcv": "TCV", "bu_code": "BU code", "product_or_service": "Product or service",
+                   "period_label": "Period", "unit_of_measure": "Unit", "billing_frequency": "Billing"}
 
 
 def plural(count: int, word: str) -> str:
@@ -191,7 +212,7 @@ def kpi_row(docs: pd.DataFrame) -> None:
     files = len(docs)
     pages = pd.to_numeric(docs["page_count"], errors="coerce")
     sizes = pd.to_numeric(docs["file_size_bytes"], errors="coerce")
-    kinds = docs["file_type"].fillna(docs["file_label"].str.rpartition(".")[2]).str.lower()
+    kinds = docs["file_type"].fillna(docs["file_label"].str.rsplit(".", n=1).str[-1]).str.lower()
     word = int(kinds.isin(["docx", "doc"]).sum())
     scanned = int(docs["ocr_used"].sum())
     families = docs.loc[docs["family_size"] > 1, "root_document_id"].nunique()
@@ -386,7 +407,10 @@ def document_preview(doc: pd.Series, rels: pd.DataFrame, chains: pd.DataFrame, t
         read = st.button("Read", icon=":material/menu_book:", type="primary", disabled=not has_file,
                          help="Read the file page by page", width="stretch")
         reviewing = st.button("Review", help="Check its metadata in Human review", width="stretch")
-        family = st.button("Family", width="stretch", help="Explore its contract family in the knowledge graph")
+        family = st.button("Family", width="stretch", help="Explore its contract family in Contract relationships")
+    if doc["status"] != data.STATUS_FAILED:
+        fields = len({spec.no for spec in review.side_config(str(doc["side"])).fields})
+        st.caption(f":material/arrow_downward: All {fields} Job Aid fields are listed below the table")
 
     pages = pd.to_numeric(doc["page_count"], errors="coerce")
     pages = int(pages) if pd.notna(pages) else None
@@ -513,6 +537,199 @@ def reader(ref: documents.FileRef, title: str) -> None:
             st.image(image.png, width="stretch", alt=f"Page {page} of {ref.name}")
 
 
+# ------------------------------------------------------------------ Job Aid metadata
+def number_text(value: Any) -> str:
+    """'3828000' -> '3,828,000'; '0.375' -> '0.375'."""
+    number = pd.to_numeric(value, errors="coerce")
+    if pd.isna(number):
+        return str(value)
+    return f"{float(number):,.6f}".rstrip("0").rstrip(".")
+
+
+def subfield_label(name: str) -> str:
+    return SUBFIELD_LABELS.get(name) or data.humanize_field(name).capitalize()
+
+
+def subfield_text(name: str, kind: str | None, value: Any) -> str:
+    if name == "percent":  # a fraction: 0.05 is 5%
+        number = pd.to_numeric(value, errors="coerce")
+        return f"{float(number) * 100:g}%" if pd.notna(number) else str(value)
+    return number_text(value) if kind in NUMBER_TYPES else str(value)
+
+
+def metadata_text(spec: review.FieldSpec, value: Any) -> str:
+    """A stored Job Aid value as text, such as 01 May 2011 or 3,828,000; empty when there is no value."""
+    if value is None or value == "" or value == [] or value == {}:
+        return ""
+    if spec.type == "date":
+        return date_text(pd.to_datetime(value, errors="coerce")) or str(value)
+    if spec.type in NUMBER_TYPES:
+        return number_text(value)
+    if spec.type == "struct" and isinstance(value, dict):
+        kinds = dict(spec.struct_fields)
+        return " · ".join(f"{subfield_label(name)}: {subfield_text(name, kinds.get(name), part)}"
+                          for name, part in value.items() if part not in (None, ""))
+    if spec.type == "struct_list" and isinstance(value, list):
+        return plural(len(value), "item")
+    return " ".join(review.display_value(spec, value).split())
+
+
+def has_value(view: review.FieldView) -> bool:
+    return bool(metadata_text(view.spec, view.value))
+
+
+def job_aid_views(rv: review.Review) -> list[review.FieldView]:
+    """Every Job Aid field of the document's side in Job Aid order, with its value and provenance. Fields outside the
+    field set the document was read with are NOT_EXTRACTED."""
+    have = {spec.name for spec in rv.cfg.fields}
+    views = review.field_views(replace(rv, cfg=review.side_config(rv.side)))
+    return [view if view.name in have or view.source != "NOT_FOUND" else replace(view, source=NOT_EXTRACTED)
+            for view in views if view.spec is not review.CLIENT_NAME]
+
+
+def value_cell(view: review.FieldView) -> str:
+    text = metadata_text(view.spec, view.value)
+    return md(text) if text else f":gray[{EMPTY_TEXT.get(view.source, 'Not found')}]"
+
+
+def source_cell(view: review.FieldView, names: dict[str, str]) -> str:
+    page = f", page {view.page}" if view.page else ""
+    if view.source == "DOCUMENT":
+        return f"This document{page}"
+    if view.source == "INHERITED":
+        parent = names.get(view.source_document_id or "", "its parent agreement")
+        return (f":violet[:material/subdirectory_arrow_right:] Inherited from "
+                f"**{md(data.truncate(parent, PARENT_CHARS))}**{page}")
+    return SOURCE_TEXT.get(view.source, "") if has_value(view) else ""
+
+
+def confidence_cell(view: review.FieldView, minimum: float) -> str:
+    if view.confidence is None or not has_value(view):
+        return ""
+    return f":{review.confidence_color(view.confidence, minimum)}-badge[{view.confidence:.0%}]"
+
+
+def evidence_cell(view: review.FieldView) -> str:
+    if view.spec.type == "struct_list" and has_value(view):
+        return "Listed below the table"
+    if not view.quote or not has_value(view):
+        return ""
+    return md(data.truncate(" ".join(str(view.quote).split()), QUOTE_CHARS))
+
+
+def metadata_table(views: list[review.FieldView], names: dict[str, str], minimum: float) -> pd.DataFrame:
+    return pd.DataFrame({
+        "No.": [view.spec.no for view in views],
+        "Field": [md(view.label) for view in views],
+        "Value": [value_cell(view) for view in views],
+        "Found in": [source_cell(view, names) for view in views],
+        "Confidence": [confidence_cell(view, minimum) for view in views],
+        "Evidence": [evidence_cell(view) for view in views],
+    })
+
+
+def csv_value(spec: review.FieldSpec, value: Any) -> str | None:
+    """Line items as JSON, dates and numbers as stored, other values as the table shows them."""
+    if spec.type == "struct_list":
+        return review.text_value(value)
+    if spec.type in ("date", *NUMBER_TYPES):
+        return None if value in (None, "") else str(value)
+    return metadata_text(spec, value) or None
+
+
+def metadata_csv(views: list[review.FieldView], names: dict[str, str]) -> bytes:
+    return data.to_csv(pd.DataFrame({
+        "job_aid_no": [view.spec.no for view in views],
+        "field": [view.label for view in views],
+        "value": [csv_value(view.spec, view.value) for view in views],
+        "source": [SOURCE_LABELS.get(view.source, view.source) for view in views],
+        "inherited_from": [names.get(view.source_document_id or "") if view.source == "INHERITED" else None
+                           for view in views],
+        "confidence": [view.confidence for view in views],
+        "page": pd.array([view.page for view in views], dtype="Int64"),
+        "evidence_quote": [view.quote for view in views],
+        "quote_found_in_text": [view.verified for view in views],
+        "column": [view.name for view in views],
+    }))
+
+
+def line_items(spec: review.FieldSpec, items: list[Any]) -> None:
+    kinds = dict(spec.struct_fields)
+    table = pd.DataFrame([item for item in items if isinstance(item, dict)], columns=list(kinds))
+    config: dict[str, Any] = {}
+    for name, kind in kinds.items():
+        if kind in NUMBER_TYPES:
+            table[name] = pd.to_numeric(table[name], errors="coerce")
+            config[name] = st.column_config.NumberColumn(subfield_label(name), format="localized")
+        else:
+            config[name] = st.column_config.TextColumn(subfield_label(name),
+                                                       width="large" if name == "description" else "medium")
+    st.dataframe(table, column_config=config, hide_index=True, placeholder="—",
+                 height="content" if len(table) <= 8 else LINE_ITEMS_HEIGHT,
+                 alt=f"{review.sentence_case(spec.label)}: {plural(len(table), 'row')}")
+
+
+def metadata_card(doc: pd.Series, names: dict[str, str]) -> None:
+    """Every Job Aid field of the selected document: its value, where it was found, the confidence and the quote."""
+    title, name = "Job Aid metadata", md(doc["display_name"])
+    with st.container(border=True), st.skeleton(height=METADATA_LOADING_HEIGHT):
+        try:
+            rv = review.open_review(doc)
+        except Exception as error:  # noqa: BLE001 - a BigQuery failure leaves the card without fields
+            card_header(title, name)
+            st.warning("The metadata could not be loaded from BigQuery.", icon=":material/cloud_off:")
+            st.caption(md(f"{type(error).__name__}: {data.truncate(str(error), 300)}"))
+            return
+        if rv is None:
+            card_header(title, name)
+            st.info("This document is no longer in BigQuery. Select **Refresh data** in the sidebar to update the "
+                    "list.", icon=":material/sync_problem:")
+            return
+        if rv.failed:
+            card_header(title, name)
+            st.warning("The pipeline could not process this file, so no metadata was extracted from it.",
+                       icon=":material/error:")
+            return
+
+        views = job_aid_views(rv)
+        numbers = list(dict.fromkeys(view.spec.no for view in views))
+        found = {view.spec.no for view in views if has_value(view)}
+        shared = [no for no in numbers if sum(view.spec.no == no for view in views) > 1]
+        controls = card_header(
+            title, f"{name} · {data.SIDES[rv.side]} Job Aid · {len(found)} of {len(numbers)} fields have a value",
+            help=f"Every field of the {md(rv.cfg.job_aid)}, in its order, with the value extracted from this "
+                 "document, where it was found, how confident the model is and the text it was based on."
+                 + (f" Rows that share a number, such as {shared[0]}, are one Job Aid field with more than one value."
+                    if shared else ""))
+        with controls:
+            show = st.segmented_control(
+                "Show", [SHOW_ALL, SHOW_FOUND, SHOW_MISSING], default=SHOW_ALL, required=True, key="repo_meta_show",
+                persist_state="session", label_visibility="collapsed") or SHOW_ALL
+            st.download_button(
+                "", data=lambda: metadata_csv(views, names),
+                file_name=f"{PurePosixPath(str(doc['file_label'])).stem}_job_aid.csv", mime="text/csv",
+                icon=":material/download:", on_click="ignore", type="tertiary",
+                help="Download every Job Aid field of this document as CSV")
+
+        shown = [view for view in views if show == SHOW_ALL or has_value(view) == (show == SHOW_FOUND)]
+        if not shown:
+            st.caption("Every field has a value." if show == SHOW_MISSING else "No field has a value.")
+        else:
+            st.table(metadata_table(shown, names, rv.min_confidence), hide_index=True, border="horizontal",
+                     height="content",
+                     alt=f"Job Aid fields of {doc['display_name']}, with each value, where it was found, the "
+                         "confidence and the evidence")
+        for view in shown:
+            if view.spec.type == "struct_list" and has_value(view):
+                with st.expander(f"{view.label} · {len(view.value):,}", expanded=True,
+                                 icon=":material/receipt_long:"):
+                    line_items(view.spec, view.value)
+        low = f"{rv.min_confidence:.0%}"
+        st.caption(f":material/info: Confidence is how sure the model is of a value: :green-badge[90% or more] "
+                   f":yellow-badge[{low} to 89%] :red-badge[below {low}]. A value below {low} sends the document to "
+                   "review, where its quote can be checked against the file.")
+
+
 # ------------------------------------------------------------------ table and preview
 def keep_selection(keys: list[str]) -> None:
     """Keep the selected document selected when the rows change, or select the first row when it is gone."""
@@ -528,7 +745,7 @@ def keep_selection(keys: list[str]) -> None:
 
 @st.fragment
 def browser(view: pd.DataFrame, queued: pd.DataFrame, total: int, rels: pd.DataFrame, chains: pd.DataFrame,
-            linked: pd.Series, date_field: str, tz: str) -> None:
+            linked: pd.Series, date_field: str, tz: str, names: dict[str, str]) -> None:
     rows, keys = table_rows(view, queued, chains, linked, date_field, tz)
     keep_selection(keys)
     show_side = components.current_side() == data.ALL_SIDES
@@ -602,6 +819,8 @@ def browser(view: pd.DataFrame, queued: pd.DataFrame, total: int, rels: pd.DataF
         else:
             card_header("Preview")
             st.caption("Select a document to see its first page, metadata and links.")
+    if not match.empty:
+        metadata_card(match.iloc[0], names)
 
 
 # ------------------------------------------------------------------ upload
@@ -716,7 +935,8 @@ with ingestion_col:
 
 view = apply_filters(docs, chosen, tz)
 browser(view, filter_queue(queued, chosen, tz), len(docs) + len(queued), dataset.rels,
-        data.version_chains(dataset.docs), data.linked_counts(dataset.rels), chosen["date_field"], tz)
+        data.version_chains(dataset.docs), data.linked_counts(dataset.rels), chosen["date_field"], tz,
+        dict(zip(dataset.docs["document_id"], dataset.docs["display_name"])))
 
 actions.badge(components.scope_text(docs), icon=":material/filter_alt:", color="gray")
 actions.download_button(

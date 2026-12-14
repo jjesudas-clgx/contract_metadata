@@ -1,7 +1,9 @@
 """File parsing: bytes -> page texts + deterministic identifiers.
 
 Scanned pages (no text layer) are flagged; the LLM client then attaches the PDF so the model reads the page images
-itself, so no separate OCR service is required. In first-page mode only page 1 of a PDF is parsed and sent.
+itself, so no separate OCR service is required. In first-page mode only the leading pages of a PDF are sent: page 1,
+or pages 1 to the page where the document's introduction starts when page 1 does not hold it (a cover page, a table of
+contents, an e-signature certificate, an order summary); see introduction_page.
 """
 from __future__ import annotations
 
@@ -11,10 +13,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 SPARSE_PAGE_CHARS = 40  # fewer characters than this (after removing e-signature stamps) => treat page as scanned
+INTRO_SEARCH_PAGES = 20  # how far introduction_page looks; with no introduction by then, first-page mode reads page 1
 # PDFium is not thread-safe: every pypdfium2 call in the package takes this lock
 PDFIUM = threading.Lock()
 
@@ -28,6 +31,33 @@ _LICENSE_NO = re.compile(r"\b\d{5}\.\d{2}\b")             # legacy license numbe
 _SR_NUMBER = re.compile(r"\bSR\d{10,12}\b")               # ServiceNow requests in file names
 _DOC_REF = re.compile(r"(?i)document\s+ref\s*:?\s*([A-Z0-9]{5}(?:-[A-Z0-9]{5}){3})")
 
+_DOC_NOUN = (r"(?:agreement|amendment|addendum|schedule|statement of work|sow|order form|ordering document|order"
+             r"|exhibit|annex|appendix|attachment|supplement|license|licence|renewal|quote|quotation|proposal|letter"
+             r"|contract|memorandum|mou|rider|terms and conditions|terms|lease|engagement letter|work order"
+             r"|change order|purchase order|task order|service description|policy)")
+_QUOTE = r"[\"“”'‘’]"
+# Wording that opens a contract (matched on the page text with whitespace collapsed): a parties clause, the document
+# describing itself or what it is issued under, recitals, or a labelled governing agreement (Oracle ordering documents)
+_INTRODUCTION = [re.compile(p) for p in (
+    r"(?i)\bby and (?:between|among)\b",
+    r"(?i)\b(?:is|are)\s+(?:hereby\s+)?(?:made\s+|entered\s+into\s+|executed\s+)?(?:by\s+and\s+)?between\b",
+    r"(?i)\b(?:agreement|contract|lease|amendment|addendum)\s+(?:is\s+)?(?:made|entered\s+into)\s+"
+    r"(?:and\s+entered\s+into\s+)?(?:as\s+of|on|this|effective)\b",
+    r"(?i)\b(?:this|the)\s+" + _QUOTE + _DOC_NOUN + _QUOTE + r"\s*\)",                    # this “Agreement”)
+    r"(?i)\bthis\s+(?:[\w&/.-]+\s+){0,5}?" + _DOC_NOUN + r"\b.{0,200}?\b(?:is|are)\s+(?:hereby\s+)?"
+    r"(?:issued\s+(?:under|pursuant)|attached\s+to|incorporated|governed\s+by\s+(?:and\s+subject\s+to\s+)?the\s+terms"
+    r"|(?:part\s+of\s+and\s+)?subject\s+to\s+the\s+(?:following\s+)?terms"
+    r"|entered\s+into\s+(?:as\s+of|on|effective|by|between|pursuant|under)"
+    r"|made\s+(?:and\s+entered\s+into\s+)?(?:as\s+of|on|this|effective|by|between|pursuant|under))",
+    r"\b(?:WHEREAS|Whereas,|RECITALS|Recitals\b|WITNESSETH)",
+    r"(?i)\bagrees?\s+as\s+follows\b",
+    r"(?i)\bentered\s+into\s+(?:a|an|that\s+certain|the|this)\s+(?:[\w&,.()/-]+\s+){0,6}?" + _DOC_NOUN + r"\b",
+    r"(?i)\b(?:desire|wish|agree|intend)s?\s+to\s+amend\b|\bhereby\s+amend",
+    r"(?i)\bthis\s+(?:letter\s+agreement|letter|engagement\s+letter)\s+(?:confirms|sets\s+(?:forth|out)|memorializes"
+    r"|constitutes|will\s+confirm|is\s+to\s+confirm)",
+    r"(?i)\b(?:applicable|governing)\s+agreements?\s*:",
+)]
+
 
 @dataclass
 class ParsedDocument:
@@ -39,8 +69,9 @@ class ParsedDocument:
     pdf_bytes: bytes | None = None  # the PDF pages that were read; attached to the LLM call when pages are scanned
     identifiers: dict[str, list[str]] = field(default_factory=dict)
     total_pages: int | None = None  # pages of the original file (page_count = pages read)
-    first_page_only: bool = False  # only page 1 of the original file was read
+    first_page_only: bool = False  # only the leading pages of the original file were read (leading_pages)
     transcribed_pages: list[int] = field(default_factory=list)  # scanned pages whose text is a model transcription
+    intro_page: int | None = None  # page of the original file where the introduction starts (introduction_page)
 
     @property
     def page_count(self) -> int:
@@ -86,22 +117,46 @@ def _pdfium_pages(data: bytes) -> list[str]:
     return pages
 
 
-def first_page_pdf(data: bytes) -> tuple[bytes, int]:
-    """(a one-page PDF holding page 1, page count of the original)."""
+def leading_pages_pdf(data: bytes, count: int) -> bytes:
+    """A PDF of the first count pages of data."""
     import pypdfium2 as pdfium
 
     with PDFIUM:
         src = pdfium.PdfDocument(data)
         try:
-            total = len(src)
             out = pdfium.PdfDocument.new()
-            out.import_pages(src, [0])
+            out.import_pages(src, list(range(count)))
             buf = io.BytesIO()
             out.save(buf)
             out.close()
         finally:
             src.close()
-    return buf.getvalue(), total
+    return buf.getvalue()
+
+
+def introduction_page(page_texts: list[str], max_pages: int = INTRO_SEARCH_PAGES) -> int | None:
+    """The first of the first max_pages pages whose text opens the contract: a parties clause ('... is made by and
+    between ...'), the document describing itself ('This Statement of Work is issued under ...'), recitals ('WHEREAS')
+    or a labelled governing agreement ('Applicable Agreement: ...'). None when no page does; scanned pages have no text
+    and never do."""
+    for number, text in enumerate(page_texts[:max_pages], start=1):
+        flat = re.sub(r"\s+", " ", text or "")
+        if any(p.search(flat) for p in _INTRODUCTION):
+            return number
+    return None
+
+
+def leading_pages(doc: ParsedDocument) -> ParsedDocument:
+    """doc as a first-page run reads it: page 1, or pages 1 to intro_page when the introduction starts on a later page
+    (a cover page, a table of contents, an e-signature certificate or an order summary comes first). A .docx has no
+    fixed pages and is returned whole."""
+    if doc.pdf_bytes is None:
+        return doc
+    count = doc.intro_page or 1
+    pages = doc.page_texts[:count]
+    return replace(doc, page_texts=pages, sparse_pages=[p for p in doc.sparse_pages if p <= count],
+                   pdf_bytes=leading_pages_pdf(doc.pdf_bytes, count), first_page_only=True,
+                   identifiers=find_identifiers("\n".join(pages), doc.file_name))
 
 
 def _pypdf_pages(data: bytes) -> list[str]:
@@ -165,23 +220,22 @@ def file_kind(data: bytes, file_name: str) -> str:
 
 
 def parse_bytes(data: bytes, file_name: str, *, first_page_only: bool = False) -> ParsedDocument:
-    """first_page_only keeps only page 1 of a PDF (or of a .doc converted to PDF). A .docx has no fixed pages and is
-    always read in full."""
+    """Every page of a PDF (or of a .doc converted to PDF); first_page_only keeps its leading pages (leading_pages).
+    A .docx has no fixed pages and is always read in full."""
     ext = file_kind(data, file_name)
-    pdf_bytes = total = None
+    pdf_bytes = None
     if ext in ("pdf", "doc"):
         pdf_bytes = data if ext == "pdf" else _doc_to_pdf(data)
-        if first_page_only:
-            pdf_bytes, total = first_page_pdf(pdf_bytes)
         pages = _pdf_pages(pdf_bytes)
     elif ext == "docx":
         pages = [_docx_text(data)]
     else:
         raise ValueError(f"unsupported file type: {file_name}")
     sparse = [i for i, t in enumerate(pages, start=1) if len(re.sub(r"\s", "", _STAMP.sub("", t))) < SPARSE_PAGE_CHARS]
-    return ParsedDocument(
+    doc = ParsedDocument(
         file_name=file_name, file_type=ext, size_bytes=len(data),
         page_texts=pages, sparse_pages=sparse if pdf_bytes else [], pdf_bytes=pdf_bytes,
         identifiers=find_identifiers("\n".join(pages), file_name),
-        total_pages=total or len(pages), first_page_only=total is not None,
+        total_pages=len(pages), intro_page=introduction_page(pages),
     )
+    return leading_pages(doc) if first_page_only else doc

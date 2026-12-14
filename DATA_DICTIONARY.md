@@ -64,9 +64,10 @@ are only linked to documents of the same side and the same client.
   extraction (`prompts/metadata_seller.txt`, `prompts/metadata_vendor.txt`), which reads the whole document. A field is
   NULL when the document does not state it (source `NOT_FOUND`); fields whose system of record is Salesforce AR, Coupa
   or an ERP are often not printed in the contract. The fields the linker uses to group documents into contract
-  families (column *Linker* below) are also read from page 1 by a second call, which fills them when the metadata
-  answer leaves them out. All other columns (client, file, classification, identifiers, links, review) are always
-  filled. A run with a named field set (`--fields relationship`) extracts only the *Linker* fields, from page 1.
+  families (column *Linker* below) are also read from page 1 (or up to the document's introduction when it starts on a
+  later page, e.g. after a cover page) by a second call, which fills them when the metadata answer leaves them out. All
+  other columns (client, file, classification, identifiers, links, review) are always filled. A run with a named field
+  set (`--fields relationship`) extracts only the *Linker* fields, from the same pages.
 - **Job Aid.** The business definition of the contract fields: *Job Aid Metadata Validation Descriptions and Source of
   Truth (1JUN26)* for the sell side (42 fields) and *Vendor Contract Metadata Extraction & Source of Truth Job Aid
   (Rev 1.0, 07-AUG-2026)* for the vendor side (19 fields). Each field is one column.
@@ -96,8 +97,8 @@ read less data.
 | --- | --- | --- |
 | `document_id` | STRING | Unique id of the document, generated from the side and the file's path in the side's folder (UUIDv5), so the same file always updates the same row. A renamed or moved file gets a new id (delete the old row). |
 | `client_id` | STRING | The client the document belongs to (`clients.client_id`). All documents of a contract family have the same client, and documents of different clients are never linked. NULL when no client was found (the row is flagged for review). |
-| `client_name` | STRING | The client's name exactly as the document writes it: from the parties clause of the first paragraph ("... between CoreLogic Solutions, LLC and United Wholesale Mortgage, LLC ..."), otherwise from the top of page 1 (letterhead, company name, a "Customer:" field). Never from signature blocks, notice addresses, later pages, file names or folder names. |
-| `client_name_source` | STRING | Where `client_name` was found: `PARTIES_CLAUSE` or `OPENING_BLOCK`. NULL when page 1 names no client. |
+| `client_name` | STRING | The client's name exactly as the document writes it: from the parties clause of the introduction ("... between CoreLogic Solutions, LLC and United Wholesale Mortgage, LLC ..."; on page 1, or on a later page after a cover page or e-signature certificate), otherwise from the top of page 1 (letterhead, company name, a "Customer:" field). Never from signature blocks, notice addresses, pages after the introduction, file names or folder names. |
+| `client_name_source` | STRING | Where `client_name` was found: `PARTIES_CLAUSE` or `OPENING_BLOCK`. NULL when neither the introduction nor page 1 names a client. |
 | `client_match` | STRING | How `client_id` was set: `REGISTRY`, `AUTO`, `FAMILY` or `MANUAL` (see [Codes](#client_match)). NULL when there is no client. |
 
 ### File
@@ -108,7 +109,7 @@ read less data.
 | `gcs_uri` | STRING | Location of the original file: its `gs://` path in the contracts bucket, from which the UI reads it. A `--source local` run stores a `file:///` path; the UI then reads `<CONTRACTS_BUCKET>/<side>_data/<file_name>`. |
 | `file_type` | STRING | `pdf`, `docx` or `doc`. |
 | `file_size_bytes` | INT64 | Size of the file in bytes. |
-| `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). First-page runs read only page 1, whatever this number. |
+| `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). First-page runs read page 1, or up to the introduction when it starts on a later page, whatever this number. |
 | `ocr_used` | BOOL | TRUE when a page that was read has no text layer (a scan), so the model read the page image (or, for a scan too large to attach, a model transcription of it). The metadata extraction reads every page. |
 | `uploaded_at` | TIMESTAMP | Last-modified time of the original file. |
 | `first_page_text` | STRING | Text of page 1. Kept to audit the classification and to recognise copies of the same document (a draft and the signed copy). NULL when page 1 is a scan without text. |
@@ -118,7 +119,7 @@ read less data.
 
 | Column | Type | What it holds |
 | --- | --- | --- |
-| `document_type` | STRING | The type of document as a code: `MSA`, `MLA`, `SOW`, `AMENDMENT`, `NDA`, `ORDER_FORM`, `ADDENDUM` or `OTHER` (see [Codes](#document_type)). Set by the classifier. It decides which links are expected (an amendment needs a parent) and which fields apply (an NDA has no fees). |
+| `document_type` | STRING | The type of document as a code, one per Salesforce Agreement Type: `MSA`, `MLA`, `MASTER_PLATFORM`, `SERVICE_AGREEMENT`, `AGREEMENT_FOR_SERVICE`, `LICENSE`, `END_USER_AGREEMENT`, `STRATEGIC_ALLIANCE`, `MSA_SOW`, `AFS_SOW`, `SOW`, `WORK_ORDER`, `SCHEDULE`, `ORDER_FORM`, `GOVERNMENT_PO`, `AMENDMENT`, `ADDENDUM`, `EVALUATION`, `NDA`, `MNDA`, `MNDA_EVAL`, `CERTIFICATE_OF_DESTRUCTION`, `LETTER_OF_UNDERSTANDING`, `LETTER` or `OTHER` (see [Codes](#document_type)). Set by the classifier. It decides which links are expected (an amendment needs a parent) and which fields apply (an NDA has no fees). |
 | `document_subtype` | STRING | A finer type in free text, e.g. "Amended and Restated SOW". Optional. |
 | `classification_confidence` | FLOAT64 | The classifier's confidence (0–1). Below 0.8 adds a `classification:` review reason. |
 | `classification_reason` | STRING | The classifier's short explanation of `document_type`. |
@@ -142,7 +143,7 @@ Salesforce AR is filled only when the document prints it.
 | --- | --- | --- | --- | --- | --- |
 | 1 | `agreement_id` | STRING | Agreement ID / AR number: the system or legacy reference number of the contract, exactly as printed (e.g. `00093478.0`, `10341.01`, `CW242792`). | Document | Yes |
 | 2 | `agreement_name` | STRING | The title of the contract as printed on page 1. | Document | Yes |
-| 3 | `agreement_type` | STRING | The category of the document as the metadata extraction reads it (Master Agreement, Statement of Work, Order Form, Schedule, Amendment, NDA, Addendum or the document's own label); when it gives none, the label of `document_type` from the classification (e.g. `Amendment` for `AMENDMENT`; source `CLASSIFICATION`). | Document | Yes |
+| 3 | `agreement_type` | STRING | The category of the document as the metadata extraction reads it: a Salesforce Agreement Type picklist value (Master Service Agreement, SOW (Statement of Work), Amendment, MNDA (Master NDA), ... or Others; the full list is the `label` of each [`document_type`](#document_type) in `config/seller.json`); when it gives none, the label of `document_type` from the classification (e.g. `Amendment` for `AMENDMENT`; source `CLASSIFICATION`). | Document | Yes |
 | 4 | `account` | STRING | The customer legal entity of the agreement (never a Cotality/CoreLogic entity). | Deal, inherits | Yes |
 | 5 | `bu_code` | STRING | The internal business unit responsible for the contract (system of record: Salesforce AR). | Deal, inherits | |
 | 6 | `agreement_effective_date` | DATE | When the terms start. | Document | Yes |
@@ -183,10 +184,11 @@ Salesforce AR is filled only when the document prints it.
 | 41 | `customer_legal_entity_name` | STRING | The client's legal name as the Job Aid defines it. Used for `counterparty_key` when `account` is empty. | Deal, inherits | Yes |
 | 42 | `price_increase_frequency` | STRING | How often prices are raised. | Deal, inherits | |
 
-For an NDA the 13 fee and pricing fields (`annual_fee_increase`, `agreement_line_items`, `currency`,
-`total_contract_value`, `contract_acv`, `payment_terms`, `price_increase_notification`, `minimums`, `ramp_up_pricing`,
-`setup_implementation_fees`, `tiered_pricing`, `sla_with_monetary_impact`, `price_increase_frequency`) do not apply
-and stay NULL; when they are extracted (`--fields all`), their `field_provenance` source is `NOT_APPLICABLE`.
+For an NDA, an MNDA and a Certificate of Destruction the 13 fee and pricing fields (`annual_fee_increase`,
+`agreement_line_items`, `currency`, `total_contract_value`, `contract_acv`, `payment_terms`,
+`price_increase_notification`, `minimums`, `ramp_up_pricing`, `setup_implementation_fees`, `tiered_pricing`,
+`sla_with_monetary_impact`, `price_increase_frequency`) do not apply and stay NULL; when they are extracted
+(`--fields all`), their `field_provenance` source is `NOT_APPLICABLE`.
 
 ### Identifiers, evidence and review
 
@@ -204,7 +206,7 @@ and stay NULL; when they are extracted (`--fields all`), their `field_provenance
 | --- | --- | --- |
 | `pipeline_version` | STRING | Version of the pipeline code that wrote the row, e.g. `3.0.0`. |
 | `model_name` | STRING | The models used: `<classification model>+<extraction model>`. |
-| `prompt_version` | STRING | Prompt version, pages read and field set, e.g. `v3-first-page-all` (v3: the Job Aid metadata call of the whole document, plus the classification and relationship fields from page 1). A run extracts a file again when its `prompt_version` is out of date for the run's prompts, pages and field set (e.g. after a prompt change). |
+| `prompt_version` | STRING | Prompt version, pages read and field set, e.g. `v6-first-page-all` (v3: the Job Aid metadata call of the whole document, plus the classification and relationship fields from page 1; v4: those fields from page 1 up to the introduction when it starts on a later page; v5: the `SCHEDULE` document type; v6: the Salesforce and vendor picklist document types and the `TERMINATES` relationship). A run extracts a file again when its `prompt_version` is out of date for the run's prompts, pages and field set (e.g. after a prompt change). |
 | `processing_status` | STRING | `SUCCESS` or `FAILED`. |
 | `error_message` | STRING | Why processing failed (e.g. the file could not be read, or the model request was blocked). NULL on success. |
 | `extracted_at` | TIMESTAMP | When the file was classified and extracted (the LLM step). |
@@ -223,8 +225,9 @@ identifiers, evidence and review, and run information. The differences:
 
 - The client is the supplier.
 - `counterparty_key` is the normalised `vendor_name`.
-- `document_type` codes: `MSA`, `SOW`, `SOFTWARE_LICENSE`, `SAAS_SUBSCRIPTION`, `AMENDMENT`, `NDA`, `ORDER_FORM`,
-  `ADDENDUM`, `OTHER`.
+- `document_type` codes: `MSA`, `SOFTWARE_LICENSE`, `SAAS_SUBSCRIPTION`, `SOW`, `SCHEDULE`, `ORDER_FORM`,
+  `CHANGE_REQUEST`, `AMENDMENT`, `ADDENDUM`, `EXHIBIT`, `APPENDIX`, `NDA`, `TERMINATION_LETTER`, `NON_CONTRACT`
+  (NA: not a contract) and `OTHER`.
 - There is no `agreement_type` column; `document_type` is the type.
 
 ### Job Aid fields
@@ -255,8 +258,9 @@ The 19 vendor Job Aid fields (the Job Aid numbers two fields #3). Scope and Link
 
 For an NDA, `contract_value`, `currency`, `fee_type`, `auto_renewal_term`, `expiration_notice`, `pr_number`,
 `ai_approval_ticket` and `bu_code_cost_centre` do not apply and stay NULL (source `NOT_APPLICABLE`, as on the sell
-side). Fields whose system of record is another system (Coupa, ERP, ServiceNow, ...) are filled only when the document
-prints them.
+side). For an NA document (`NON_CONTRACT`: not a contract) every field except `agreement_name` and `vendor_name` does
+not apply, so it is not flagged for a missing effective date. Fields whose system of record is another system (Coupa,
+ERP, ServiceNow, ...) are filled only when the document prints them.
 
 ## clients
 
@@ -296,7 +300,7 @@ a `:parent` row.
 | `from_document_id` | STRING | The document that has the relationship, i.e. the child (the amendment, SOW, earlier copy, ...). |
 | `from_file_name` | STRING | `file_name` of the from-document, copied in so most questions need no join. |
 | `from_document_type` | STRING | `document_type` of the from-document. |
-| `relationship` | STRING | The type of link, read as *from-document* relationship *to-document*: `AMENDS`, `AMENDS_AND_RESTATES`, `RENEWS`, `ADDENDUM_TO`, `ISSUED_UNDER`, `VERSION_OF` or `RELATED_TO` (see [Codes](#relationship)). |
+| `relationship` | STRING | The type of link, read as *from-document* relationship *to-document*: `AMENDS`, `AMENDS_AND_RESTATES`, `RENEWS`, `TERMINATES`, `ADDENDUM_TO`, `ISSUED_UNDER`, `VERSION_OF` or `RELATED_TO` (see [Codes](#relationship)). |
 | `to_document_id` | STRING | The related document: the parent or the cited agreement. NULL when the cited agreement has not been uploaded (`UNMATCHED`), or when a reviewer recorded that the document has no parent. |
 | `to_file_name` | STRING | `file_name` of the to-document. |
 | `to_document_type` | STRING | `document_type` of the to-document. |
@@ -333,7 +337,7 @@ family, to find everything under an MSA, or to keep only the latest copy of each
 | `document_type` | STRING | `document_type` of the document, copied in. |
 | `root_document_id` | STRING | The top of the tree, which identifies the contract family: the same for the root and everything under it. A standalone document is its own root. Group by it to get the families. |
 | `parent_document_id` | STRING | The immediate parent. NULL for a root or standalone document. |
-| `parent_relationship` | STRING | How the document relates to its parent: `AMENDS`, `AMENDS_AND_RESTATES`, `RENEWS`, `ADDENDUM_TO`, `ISSUED_UNDER` or `VERSION_OF`. NULL without a parent. |
+| `parent_relationship` | STRING | How the document relates to its parent: `AMENDS`, `AMENDS_AND_RESTATES`, `RENEWS`, `TERMINATES`, `ADDENDUM_TO`, `ISSUED_UNDER` or `VERSION_OF`. NULL without a parent. |
 | `depth` | INT64 | 0 = root or standalone, 1 = child of the root, 2 = grandchild, ... |
 | `ancestor_document_ids` | ARRAY&lt;STRING&gt; | The path from the root down to the parent (the document itself excluded). Everything under document X: `WHERE 'X' IN UNNEST(ancestor_document_ids)`. |
 | `family_role` | STRING | `STANDALONE` (no parent, no children), `ROOT` (no parent, has children) or `CHILD`. |
@@ -424,18 +428,43 @@ For a single link type, filter on the property: `-[l:LINKS_TO WHERE l.relationsh
 
 ### document_type
 
+The codes follow the Salesforce Agreement Type picklist (sell side) and the vendor agreement type list; each code's
+`label` in `config/<side>.json` is the picklist value (NA is `NON_CONTRACT`).
+
 | Code | Side | Meaning |
 | --- | --- | --- |
-| `MSA` | both | Master agreement that governs later SOWs, schedules or orders. |
-| `MLA` | seller | Master or standalone software or data license agreement. |
+| `MSA` | both | Master Service Agreement (vendor: MSA): a master agreement that governs later SOWs, schedules, work orders or orders. |
+| `MLA` | seller | Master License Agreement: master software or data license agreement. |
+| `MASTER_PLATFORM` | seller | Master Portal/Platform Agreement: a master agreement titled as a portal or platform agreement. |
+| `SERVICE_AGREEMENT` | seller | Service Agreement: a services agreement not titled as a master agreement or an Agreement for Service (e.g. a Flood Services Agreement). |
+| `AGREEMENT_FOR_SERVICE` | seller | Agreement For Service (AFS) that does not also hold a statement of work. |
+| `LICENSE` | seller | License Agreement: a standalone (not master) software or data license agreement. |
+| `END_USER_AGREEMENT` | seller | End User Agreement: end user license agreement or end user terms. |
+| `STRATEGIC_ALLIANCE` | seller | Strategic Alliance: alliance, partner, reseller, referral, distribution or co-marketing agreement. |
+| `MSA_SOW` | seller | MSA+SOW: one document holding both a master agreement and a statement of work. |
+| `AFS_SOW` | seller | AFS+SOW: one document holding both an Agreement for Service and a statement of work. |
 | `SOFTWARE_LICENSE` | vendor | Software license agreement (on-premise or term license). |
-| `SAAS_SUBSCRIPTION` | vendor | SaaS or cloud subscription agreement. |
-| `SOW` | both | Statement of work, schedule or order issued under a master agreement (vendor: also event or project proposals and work orders). |
-| `AMENDMENT` | both | Amends, extends, renews or amends and restates an earlier agreement or SOW. |
-| `NDA` | both | Non-disclosure or confidentiality agreement. |
-| `ORDER_FORM` | both | Order form or quote (vendor: also purchase order terms). |
-| `ADDENDUM` | both | Addendum, exhibit or attachment incorporated into another agreement (vendor: also DPAs and general conditions). |
-| `OTHER` | both | Any other agreement. Always flagged for review. |
+| `SAAS_SUBSCRIPTION` | vendor | Subscription Agreement: SaaS, cloud, data or content subscription agreement. |
+| `SOW` | both | Statement of work or order issued under a master agreement (vendor: also work and task orders and signed event or project proposals). |
+| `WORK_ORDER` | seller | Work Order: a document titled Work Order or Task Order (a government agency's order is `GOVERNMENT_PO`). |
+| `SCHEDULE` | both | A document whose own title calls it a Schedule (e.g. "Schedule 9 Insurance Requirements", "Schedule CW507459 to the Master Services Agreement"), issued under or attached to a master agreement. Never `SOW`, `ORDER_FORM` or `ADDENDUM`; an amendment of a schedule is `AMENDMENT`. |
+| `ORDER_FORM` | both | Order form, quote or purchase order (seller: not from a government agency). |
+| `GOVERNMENT_PO` | seller | Government Purchase Orders: purchase, delivery or task order from a federal, state, county or city agency. |
+| `CHANGE_REQUEST` | vendor | Change Request: a document titled change request, change order or CRD that changes a SOW, order or agreement. Flagged for review when it links to no parent. |
+| `AMENDMENT` | both | Amends, extends, renews or amends and restates an earlier agreement, SOW, schedule or order. Flagged for review when it links to no parent. |
+| `ADDENDUM` | both | Addendum or attachment incorporated into another agreement (seller: also exhibits; vendor: also riders, DPAs, BAAs and general conditions). |
+| `EXHIBIT` | vendor | Exhibit: a separate document titled Exhibit to another agreement. |
+| `APPENDIX` | vendor | Appendix: a separate document titled Appendix or Annex to another agreement. |
+| `EVALUATION` | seller | Evaluation Agreement: evaluation, trial, pilot or proof-of-concept agreement. |
+| `NDA` | both | Non-disclosure or confidentiality agreement (seller: one-way; vendor: one-way or mutual). |
+| `MNDA` | seller | MNDA (Master NDA): mutual or master non-disclosure agreement without evaluation terms. |
+| `MNDA_EVAL` | seller | MNDA + Eval: non-disclosure agreement that also grants an evaluation or trial. |
+| `CERTIFICATE_OF_DESTRUCTION` | seller | Certificate of Destruction: certifies that confidential information or data was returned or destroyed. |
+| `LETTER_OF_UNDERSTANDING` | seller | Letter of Understanding: letter of understanding or intent, or a letter agreement. |
+| `LETTER` | seller | Letter (Other): any other letter, e.g. a consent, waiver, notice, termination or non-renewal letter. |
+| `TERMINATION_LETTER` | vendor | Termination Letter: letter, notice or short agreement that terminates, cancels or does not renew an agreement, order or service. Flagged for review when it links to no parent. |
+| `NON_CONTRACT` | vendor | NA: not an agreement or part of one (an invoice, certificate of insurance, tax form, audit report, questionnaire or unsigned proposal). Only `agreement_name` and `vendor_name` apply. |
+| `OTHER` | both | Others: any other agreement. Always flagged for review. |
 
 ### relationship
 
@@ -447,8 +476,9 @@ relationship *to-document*.
 | `AMENDS` | Changes some terms of the to-document. | Yes |
 | `AMENDS_AND_RESTATES` | Replaces the to-document's terms in full. | Yes |
 | `RENEWS` | Renews or extends the to-document. | Yes |
-| `ADDENDUM_TO` | An addendum or exhibit attached to the to-document. | Yes |
-| `ISSUED_UNDER` | A SOW or order placed under the master agreement. | Yes |
+| `TERMINATES` | Terminates, cancels or does not renew the to-document (a termination letter or notice). | Yes |
+| `ADDENDUM_TO` | An addendum, exhibit or appendix attached to the to-document. | Yes |
+| `ISSUED_UNDER` | A SOW, schedule or order placed under the master agreement. | Yes |
 | `VERSION_OF` | An earlier copy (draft, partially signed) of the to-document, which is the latest copy. Found by comparing page 1, never from a citation. | Yes |
 | `RELATED_TO` | Mentions the to-document without belonging under it. | No |
 
@@ -457,7 +487,7 @@ relationship *to-document*.
 | Code | Meaning |
 | --- | --- |
 | `REFERENCE_MATCH` | The from-document cites the to-document (by number, title, date or type) and the linker matched the citation to an uploaded document. On a `:parent` row the citation is in an earlier copy of the from-document (the latest copy's own citations matched nothing, e.g. it cites only "the Agreement dated ..."); `link_reason` names that copy. |
-| `ENVELOPE` | No citation gave a parent, but the document (a SOW, order form or addendum) was signed in the same DocuSign envelope as exactly one possible parent. |
+| `ENVELOPE` | No citation gave a parent, but the document (a SOW, work order, schedule, order form, government purchase order, addendum, exhibit or appendix) was signed in the same DocuSign envelope as exactly one possible parent. |
 | `VERSION_MATCH` | An earlier copy of the same document: same counterparty (or a longer form of its name) and type, and page 1 at least 85% similar (for scans: the same title and effective date). |
 | `MANUAL` | Set by a reviewer; the linker keeps it. |
 
@@ -477,15 +507,15 @@ relationship *to-document*.
 | `AUTO` | The name matches no registered client, so the pipeline created the client (`clients.registered = FALSE`). |
 | `FAMILY` | The document names no client, or an unregistered one that differs from its family's, so it takes the client of its contract family. |
 | `MANUAL` | Set by a reviewer; every later run keeps it. With `client_id` NULL it records that the document has no client. |
-| NULL | No client: neither page 1 nor the contract family names one. Flagged for review. |
+| NULL | No client: neither the document (its introduction or page 1) nor the contract family names one. Flagged for review. |
 
 ### client_name_source
 
 | Code | Meaning |
 | --- | --- |
-| `PARTIES_CLAUSE` | The parties clause of the first paragraph ("This Agreement is entered into by CoreLogic Solutions, LLC and ..."). |
-| `OPENING_BLOCK` | The top of page 1 (letterhead, company name, a "Customer:" field). Used when the first paragraph has no parties clause or names the client only by role. |
-| NULL | Page 1 names no client. |
+| `PARTIES_CLAUSE` | The parties clause of the introduction, on page 1 or on a later page after a cover page ("This Agreement is entered into by CoreLogic Solutions, LLC and ..."). |
+| `OPENING_BLOCK` | The top of page 1 (letterhead, company name, a "Customer:" field). Used when the introduction has no parties clause or names the client only by role. |
+| NULL | Neither the introduction nor page 1 names a client. |
 
 ### execution_status
 
@@ -494,7 +524,7 @@ relationship *to-document*.
 | `FULLY_EXECUTED` | All parties have signed. |
 | `PARTIALLY_SIGNED` | Some, but not all, parties have signed. |
 | `UNSIGNED` | Nobody has signed (e.g. a draft or redline). |
-| `UNKNOWN` | Cannot be told. First-page runs only see the signatures when page 1 shows them (or an e-signature stamp) or the file name says so ("executed", "draft", ...), so this is common today. |
+| `UNKNOWN` | Cannot be told. First-page runs only see the signatures when the pages they read (page 1, or up to the introduction) show them (or an e-signature stamp) or the file name says so ("executed", "draft", ...), so this is common today. |
 
 ### field_provenance.source
 
@@ -528,10 +558,10 @@ Each entry in `review_reasons` starts with its category:
 | Prefix | Raised when | Example |
 | --- | --- | --- |
 | `classification:` | The classifier's confidence is below 0.8, it returned an unknown type, or the type is `OTHER`. | `classification: document type OTHER` |
-| `client:` | No client was found; the document names another client than its family; a name matches two registered clients; or a reviewer's parent belongs to another client. | `client: no client named in the first paragraph or the opening block of page 1, nor by its contract family` |
-| `field:` | A value's confidence is below 0.7, its quote was not found in the text, or a client name was ignored (not on page 1, a Cotality entity, or not a name). | `field: low confidence agreement_name (0.6)` |
+| `client:` | No client was found; the document names another client than its family; a name matches two registered clients; or a reviewer's parent belongs to another client. | `client: no client named in the introduction or the opening block of page 1, nor by its contract family` |
+| `field:` | A value's confidence is below 0.7, its quote was not found in the text, or a client name was ignored (found after the introduction's page, a Cotality entity, or not a name). | `field: low confidence agreement_name (0.6)` |
 | `missing:` | A required field is empty (seller: `agreement_name`, `account`, `agreement_effective_date`; vendor: `agreement_name`, `vendor_name`, `agreement_effective_date`). | `missing: agreement_effective_date` |
-| `link:` | The document cites a parent that is not uploaded, is an amendment without a parent, has an ambiguous parent match, or its parent is not in the table; or a candidate parent was rejected (it would create a loop or join two clients). | `link: cites a parent agreement that was not found (Master Services Agreement dated 2018-08-16)` |
+| `link:` | The document cites a parent that is not uploaded, is an amendment, change request or termination letter without a parent, has an ambiguous parent match, or its parent is not in the table; or a candidate parent was rejected (it would create a loop or join two clients). | `link: cites a parent agreement that was not found (Master Services Agreement dated 2018-08-16)` |
 | `processing:` | The file could not be processed; see `error_message`. | `processing: failed - see error_message` |
 
 The `client:`, `missing:` and `link:` reasons are recomputed on every link run, so they disappear by themselves once

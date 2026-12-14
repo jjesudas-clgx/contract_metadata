@@ -31,9 +31,10 @@ STATUS_ICONS = {
 }
 CLIENT_CHIPS = {
     "REGISTRY": review.Chip("Registered", "green", ":material/verified:", "Matched to a client in config/clients.json"),
-    "AUTO": review.Chip("Auto-created", "gray", None, "Not in config/clients.json: created from the name on page 1"),
+    "AUTO": review.Chip("Auto-created", "gray", None,
+                        "Not in config/clients.json: created from the name on page 1 or in the introduction"),
     "FAMILY": review.Chip("Family", "violet", ":material/subdirectory_arrow_right:",
-                          "No client named on page 1: taken from the document's contract family"),
+                          "No client named on page 1 or in the introduction: taken from the contract family"),
     "MANUAL": review.Chip("Reviewer", "blue", ":material/person:", "Set by a reviewer"),
 }
 DECISION_COLORS: dict[str, data.BadgeColor] = {
@@ -427,7 +428,7 @@ def link_rows(rv: review.Review, draft: review.Draft, state: review.ParentState,
         issue(detail)
 
     value, chip, _ = row("Client", help="The client the contract is with. Automatic resolves it from the client name "
-                                        "as written on page 1, or from the contract family.")
+                                        "as written on page 1 or in the introduction, or from the contract family.")
     with value:
         review.client_input(rv, clients)
     show_chip(chip, client_chip(rv, draft))

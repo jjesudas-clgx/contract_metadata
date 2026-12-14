@@ -1,7 +1,8 @@
 """Clients: the companies Cotality contracts with (the customer on the sell side, the supplier on the vendor side).
 
-Stage 1 extracts each document's client_name from the parties clause of its first paragraph, or else from the opening
-block of page 1. The linker turns it into client_id (client_match says how):
+Stage 1 extracts each document's client_name from the parties clause of its introduction (its first paragraph, on page
+1 or after a cover page), or else from the opening block of page 1. The linker turns it into client_id (client_match
+says how):
   REGISTRY  the name matches a client registered in config/clients.json (fixed client_id and client_code)
   AUTO      an unregistered name: the client is created automatically with client_id = UUIDv5 of 'client/<normalised
             name>', so the same name always gets the same id (registering it later keeps that id)

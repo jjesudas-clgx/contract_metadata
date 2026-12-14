@@ -32,8 +32,18 @@ MATCH_THRESHOLD = 0.5
 AMBIGUITY_MARGIN = 0.1
 VERSION_SIMILARITY = 0.85
 DATE_CONFLICT_DAYS = 366
-MASTER_TYPES = {"MSA", "MLA", "SOFTWARE_LICENSE", "SAAS_SUBSCRIPTION"}
-_COMPATIBLE = (MASTER_TYPES, {"SOW", "ORDER_FORM"})
+MASTER_TYPES = {"MSA", "MLA", "MASTER_PLATFORM", "SERVICE_AGREEMENT", "AGREEMENT_FOR_SERVICE", "LICENSE", "MSA_SOW",
+                "AFS_SOW", "STRATEGIC_ALLIANCE", "SOFTWARE_LICENSE", "SAAS_SUBSCRIPTION"}
+ORDER_TYPES = {"SOW", "WORK_ORDER", "SCHEDULE", "ORDER_FORM", "GOVERNMENT_PO"}
+ADDENDUM_TYPES = {"ADDENDUM", "EXHIBIT", "APPENDIX"}
+# types a citation may name for one another (e.g. 'the Master Agreement' cited as MSA is an MLA or MSA+SOW)
+_COMPATIBLE = (MASTER_TYPES, ORDER_TYPES | {"MSA_SOW", "AFS_SOW"}, ADDENDUM_TYPES, {"NDA", "MNDA", "MNDA_EVAL"},
+               {"EVALUATION", "MNDA_EVAL"}, {"AMENDMENT", "CHANGE_REQUEST"})
+# never the agreement an addendum, exhibit or appendix signed in the same envelope belongs to
+_NOT_ADDENDUM_PARENT = ADDENDUM_TYPES | {"AMENDMENT", "CHANGE_REQUEST", "TERMINATION_LETTER", "NON_CONTRACT"}
+# types flagged for review when they link to no parent: they change or end an agreement, which should be uploaded
+_NEEDS_PARENT = {"AMENDMENT": "amendment", "CHANGE_REQUEST": "change request",
+                 "TERMINATION_LETTER": "termination letter"}
 _EXEC_RANK = {"FULLY_EXECUTED": 3, "PARTIALLY_SIGNED": 2, "UNSIGNED": 1}
 _LINK_IDS = ("agreement_numbers", "docusign_envelope_ids", "other_ids")  # template ids are shared across customers
 _DERIVED_REASONS = ("link:", "missing:", "client:")
@@ -367,10 +377,10 @@ def _proposals(r: dict, refs: list[dict], found: list[tuple], versions: dict, la
                               reason=f"cites {_describe(ref)} ({', '.join(why)})"))
     props.sort(key=lambda p: (PARENT_RELATIONSHIPS.index(p["relationship"]), -p["confidence"]))
     env = envelopes(r)
-    if env and r.get("document_type") in ("SOW", "ORDER_FORM", "ADDENDUM"):
+    if env and r.get("document_type") in ORDER_TYPES | ADDENDUM_TYPES:
         same = [c for c in latest if c["document_id"] != rid and envelopes(c) & env and not _other_client(r, c)]
-        if r["document_type"] == "ADDENDUM":
-            hits = [c for c in same if c.get("document_type") not in ("ADDENDUM", "AMENDMENT")]
+        if r["document_type"] in ADDENDUM_TYPES:
+            hits = [c for c in same if c.get("document_type") not in _NOT_ADDENDUM_PARENT]
             rel, conf = "ADDENDUM_TO", 0.8
         else:
             hits = [c for c in same if c.get("document_type") in MASTER_TYPES]
@@ -616,8 +626,8 @@ def link_group(cfg: SideConfig, rows: dict[str, dict], stored_links=(), registry
                 reasons.append(rejected[rid])
             elif not pid and unmatched:
                 reasons.append(f"link: cites a parent agreement that was not found ({_describe(unmatched[0])})")
-            elif not pid and r.get("document_type") == "AMENDMENT":
-                reasons.append("link: amendment without a parent agreement")
+            elif not pid and r.get("document_type") in _NEEDS_PARENT:
+                reasons.append(f"link: {_NEEDS_PARENT[r['document_type']]} without a parent agreement")
             if rid in accepted and accepted[rid]["ambiguous"]:
                 reasons.append("link: ambiguous parent match - more than one agreement fits the citation")
             na = cfg.not_applicable_for(r.get("document_type"))
@@ -627,7 +637,7 @@ def link_group(cfg: SideConfig, rows: dict[str, dict], stored_links=(), registry
             if other and r.get("client_id") and other != r["client_id"]:
                 reasons.append(f"client: the parent set by a reviewer belongs to another client ({codes.get(other, other)})")
             if not r.get("client_id") and r.get("client_match") != "MANUAL":
-                reasons.append("client: no client named in the first paragraph or the opening block of page 1, nor by "
+                reasons.append("client: no client named in the introduction or the opening block of page 1, nor by "
                                "its contract family")
         r["review_reasons"] = reasons
         r["needs_review"] = bool(reasons) or not _ok(r)

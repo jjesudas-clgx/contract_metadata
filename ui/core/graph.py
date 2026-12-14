@@ -779,7 +779,7 @@ def selected(view: GraphView, selection: Any) -> NodeRef | LinkRef | None:
 def relationship_table(view: GraphView) -> pd.DataFrame:
     """The drawn relationships as rows: who cites what, how it was found and the supporting evidence."""
     rels = view.rels
-    target = rels["to_name"].where(rels["to_name"].notna(), "Not uploaded: " + rels["citation"])
+    target = rels["to_name"].where(rels["to_name"].notna(), "Not uploaded: " + rels["citation"].astype(object))
     return pd.DataFrame({
         "From": rels["from_name"],
         "Relationship": rels["relationship_label"],

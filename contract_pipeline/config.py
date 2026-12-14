@@ -20,7 +20,7 @@ RELATIONSHIP_FIELDS = "relationship"  # the fields the extraction call asks for 
 
 # Relationships that make the referenced document the *parent* of the citing document,
 # in priority order (immediate parent first). RELATED_TO is informational only.
-PARENT_RELATIONSHIPS = ["AMENDS", "AMENDS_AND_RESTATES", "RENEWS", "ADDENDUM_TO", "ISSUED_UNDER"]
+PARENT_RELATIONSHIPS = ["AMENDS", "AMENDS_AND_RESTATES", "RENEWS", "TERMINATES", "ADDENDUM_TO", "ISSUED_UNDER"]
 
 
 @dataclass(frozen=True)

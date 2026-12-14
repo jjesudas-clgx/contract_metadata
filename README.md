@@ -42,7 +42,7 @@ client. See [Clients](#clients).
 | --- | --- |
 | `cli.py` | Command line, logging, runs the steps. |
 | `pipeline.py` | The extract and link steps for one side. |
-| `parse.py` | File bytes to page texts and identifiers; first-page slicing. |
+| `parse.py` | File bytes to page texts and identifiers; finds each document's introduction and slices the leading pages for first-page runs. |
 | `prompts.py` | Renders `prompts/*.txt`; `PROMPT_VERSION`. |
 | `metadata.py` | The Job Aid metadata call: its prompt and answer template, and the mapping of its answer to the columns. |
 | `llm.py` | LiteLLM client, transcription of scanned documents too large to attach, and the ledger of cost and tokens (`SpendLedger`). |
@@ -92,13 +92,13 @@ then the tables, run both files again and rerun the pipeline (rows written by re
 | --- | --- | --- |
 | `--side seller\|vendor\|both` | `both` | Sides to extract and link (export always covers both). |
 | `--steps` | `extract,link,export` | Comma-separated subset of the steps. |
-| `--pages first\|all` | `first` | Pages the classification and relationship-field calls read: page 1 of each PDF, or every page. The metadata call always reads every page. |
+| `--pages first\|all` | `first` | Pages the classification and relationship-field calls read: page 1 of each PDF (or up to its introduction when that starts on a later page), or every page. The metadata call always reads every page. |
 | `--fields` | `all` | `all`: every Job Aid field (the metadata call plus the relationship-field call). Or a field set from the config's `field_sets` (e.g. `relationship`): only its fields, from the relationship-field call, no metadata call. |
 | `--source bucket\|local` | `bucket` when `CONTRACTS_BUCKET` is set, else `local` | Extract: read the files from the contracts bucket (`<CONTRACTS_BUCKET>/<side>_data/`), or from the local input folders (`SELLER_INPUT_DIR`, `VENDOR_INPUT_DIR`). |
 | `--only TEXT` | | Only files whose path (relative to the side's folder) contains TEXT. |
 | `--limit N` | | At most N files per side. |
 | `--workers N` | `4` | Parallel LLM requests. |
-| `--reasoning-effort` | `LITELLM_REASONING_EFFORT` or `low` | Passed to the model (`none` to omit). |
+| `--reasoning-effort` | `LITELLM_REASONING_EFFORT` or `medium` | Passed to the model (`none` to omit). |
 | `--force` | | Re-extract files that already have an up-to-date result. |
 | `--reload` | | Link: reload every stored result, not only new ones (e.g. after the tables were reset). |
 | `--env-file PATH` | `.env` | Settings file; environment variables override it. |
@@ -121,8 +121,8 @@ gcloud auth application-default login
 | Page | What it is for |
 | --- | --- |
 | Operations dashboard | Headline figures with trends, document intake over time, pipeline coverage, the client portfolio and mix, the document mix and the exception queue. Each exception category opens its documents, with a CSV download and a button that starts reviewing them. |
-| Knowledge graph explorer | The contract families of a client, a document or the whole portfolio as an interactive graph, including agreements that are cited but not uploaded. Click a document or a link to see its metadata and evidence, then open it for review. |
-| Document repository | Every contract file, with search and filters (type, status, client, a date range, execution, family role, latest versions, scanned). Preview a document's metadata, versions and links; read the file page by page; upload new files (see below). |
+| Document repository | Every contract file, with search and filters (type, status, client, a date range, execution, family role, latest versions, scanned). Preview a document's metadata, versions and links, and see every Job Aid field extracted from it (42 sell-side, 18 vendor) with its value, where it was found, the confidence and the evidence, downloadable as CSV; read the file page by page; upload new files (see below). |
+| Contract relationships | The contract families of a client, a document or the whole portfolio as an interactive graph, including agreements that are cited but not uploaded. Click a document or a link to see its metadata and evidence, then open it for review. |
 | Human review | Work through a review queue: check each value against the highlighted evidence on its page, correct fields, the client, the document type and the parent link, then approve, reject or request re-extraction. |
 | AI contract assistant | Chat about the contracts. The assistant answers from read-only SQL over BigQuery, full-text search of the contract pages and the contract families, and cites the documents and pages it used. |
 
@@ -170,14 +170,23 @@ Notes:
 
 1. **extract**: for every file of the side's folder, `<CONTRACTS_BUCKET>/<side>_data/` (or `data/<side>` with
    `--source local`; recursive), three model calls:
-   - *classification* of page 1 (or every page with `--pages all`): document type and subtype;
+   - *classification* of page 1 (or of the pages up to the introduction, see below; every page with `--pages all`):
+     document type and subtype;
    - *Job Aid metadata* of the **whole document**: the contract team's prompt (`prompts/metadata_<side>.txt`, used
      verbatim) answers every Job Aid field with its value, evidence, page and confidence. `metadata` entries in
      `config/<side>.json` map answer keys to columns where the names or shapes differ (for example the vendor
      `contract_acv` and `total_contract_value` answers fill `contract_value`);
-   - *relationship fields* of page 1: execution status, identifiers, the agreements the document cites, the client's
-     name, and the fields the linker relies on (agreement id and name, counterparty, effective and executed dates) as
-     a fallback.
+   - *relationship fields* of the same pages as the classification: execution status, identifiers, the agreements the
+     document cites, the client's name, and the fields the linker relies on (agreement id and name, counterparty,
+     effective and executed dates) as a fallback.
+
+   **Pages read for classification and relationships.** A contract's introduction is the opening paragraph that names
+   the document and its parties, or the agreement it is issued under ("This Amendment No. 2 is made by and between
+   ...", "WHEREAS ...", "This SOW is issued under the Master Services Agreement dated ...", "Applicable Agreement:
+   ..."). When page 1 holds it, only page 1 is read. When page 1 is a cover page, a table of contents, an e-signature
+   certificate, a cover letter or an order summary, the pipeline looks for the introduction on the next pages (up to
+   page 20) and reads page 1 up to that page, so the client and the cited parent agreement come from the introduction.
+   A document without a recognisable introduction (a letter, a scan) is read from page 1 only.
 
    The metadata answer wins for every field it answers, including a deliberate null (for example an amendment's
    `agreement_id` when only the parent's number appears); the relationship-field call fills a field only when the
@@ -208,9 +217,11 @@ folder), so rerunning a file updates its rows instead
 of adding new ones. A file that is renamed or moved gets a new `document_id`; delete the old row in BigQuery.
 
 `prompt_version` on every row records the prompt wording, the pages read and the field set, for example
-`v3-first-page-all` (v3 added the Job Aid metadata call; results of earlier versions are re-extracted on the next run).
-After changing a prompt template (including `prompts/metadata_*.txt`), bump `PROMPT_VERSION` in
-`contract_pipeline/prompts.py` so the next run re-extracts every file.
+`v6-first-page-all` (v3 added the Job Aid metadata call; v4 reads up to the introduction when page 1 does not hold it;
+v5 added the `SCHEDULE` document type; v6 the Salesforce and vendor picklist document types and the `TERMINATES`
+relationship). After changing a prompt template (including `prompts/metadata_*.txt`) or the
+document types in `config/*.json`, bump `PROMPT_VERSION` in `contract_pipeline/prompts.py` so the next run
+re-extracts every file.
 
 ## Clients
 
@@ -219,21 +230,22 @@ on the vendor side). The linker links documents of the same client only, so a co
 descendants, at any depth) has one client, and agreements of two clients never end up in one tree, even when they cite
 the same agreement number or share a DocuSign envelope.
 
-- **The name** (`client_name`) is extracted as written in the parties clause of the first paragraph ("... between
-  CoreLogic Solutions, LLC and United Wholesale Mortgage, LLC ..."), otherwise from the opening block of page 1
-  (letterhead, company name, a "Customer:" field); `client_name_source` says which. Signature blocks, notice
-  addresses, later pages, file names and folder names are never used (documents will be uploaded to GCS without a
-  folder structure), and Cotality/CoreLogic entities are never the client.
+- **The name** (`client_name`) is extracted as written in the parties clause of the introduction ("... between
+  CoreLogic Solutions, LLC and United Wholesale Mortgage, LLC ..."; on page 1, or on a later page after a cover page),
+  otherwise from the opening block of page 1 (letterhead, company name, a "Customer:" field); `client_name_source`
+  says which. Signature blocks, notice addresses, pages after the introduction, file names and folder names are never
+  used (documents will be uploaded to GCS without a folder structure), and Cotality/CoreLogic entities are never the
+  client.
 - **The client** (`client_id`, `client_match`) is set by the linker:
   `REGISTRY` the name, or a former or d/b/a name it states, matches a client of `config/clients.json`;
   `AUTO` an unregistered name: the pipeline creates the client (`registered = false`, client_id = UUIDv5 of the
   normalised name, so it never changes);
   `FAMILY` the document names no client (or an unregistered one that differs): it takes its family's client;
   `MANUAL` set by a reviewer (Human review page, or in BigQuery); the pipeline keeps it.
-- **No client:** when neither page 1 nor the contract family names a client (for example an NDA that names the other
-  party only in its signature block), `client_id` is NULL and the row gets the review reason
-  "client: no client named in the first paragraph ...". A reviewer sets the client on the Human review page of the UI,
-  or in BigQuery (`client_id`, and `client_match = 'MANUAL'`).
+- **No client:** when neither the document (its introduction or page 1) nor the contract family names a client (for
+  example an NDA that names the other party only in its signature block), `client_id` is NULL and the row gets the
+  review reason "client: no client named in the introduction ...". A reviewer sets the client on the Human review page
+  of the UI, or in BigQuery (`client_id`, and `client_match = 'MANUAL'`).
 - Conflicts get a `client:` review reason, for example a document that names another client than its family's, or a
   name that matches two registered clients. A parent candidate of another client is rejected (`link:` reason).
 

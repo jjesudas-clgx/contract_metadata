@@ -37,13 +37,35 @@ SIDE_OPTIONS = [ALL_SIDES, *SIDES.values()]
 TYPE_LABELS = {
     "MSA": "MSA",
     "MLA": "MLA",
+    "MASTER_PLATFORM": "Master portal/platform agreement",
+    "SERVICE_AGREEMENT": "Service agreement",
+    "AGREEMENT_FOR_SERVICE": "Agreement for service",
+    "LICENSE": "License agreement",
+    "SOFTWARE_LICENSE": "Software license",
+    "SAAS_SUBSCRIPTION": "Subscription agreement",
+    "END_USER_AGREEMENT": "End user agreement",
+    "STRATEGIC_ALLIANCE": "Strategic alliance",
+    "MSA_SOW": "MSA + SOW",
+    "AFS_SOW": "AFS + SOW",
     "SOW": "SOW",
+    "WORK_ORDER": "Work order",
+    "SCHEDULE": "Schedule",
     "ORDER_FORM": "Order form",
+    "GOVERNMENT_PO": "Government purchase order",
+    "CHANGE_REQUEST": "Change request",
     "AMENDMENT": "Amendment",
     "ADDENDUM": "Addendum",
+    "EXHIBIT": "Exhibit",
+    "APPENDIX": "Appendix",
+    "EVALUATION": "Evaluation agreement",
     "NDA": "NDA",
-    "SOFTWARE_LICENSE": "Software license",
-    "SAAS_SUBSCRIPTION": "SaaS subscription",
+    "MNDA": "MNDA (master NDA)",
+    "MNDA_EVAL": "MNDA + evaluation",
+    "CERTIFICATE_OF_DESTRUCTION": "Certificate of destruction",
+    "LETTER_OF_UNDERSTANDING": "Letter of understanding",
+    "LETTER": "Letter (other)",
+    "TERMINATION_LETTER": "Termination letter",
+    "NON_CONTRACT": "Not a contract (NA)",
     "OTHER": "Other",
 }
 UNCLASSIFIED = "Unclassified"
@@ -60,6 +82,7 @@ RELATIONSHIP_LABELS = {
     "AMENDS": "Amends",
     "AMENDS_AND_RESTATES": "Amends and restates",
     "RENEWS": "Renews",
+    "TERMINATES": "Terminates",
     "ADDENDUM_TO": "Addendum to",
     "ISSUED_UNDER": "Issued under",
     "VERSION_OF": "Earlier version of",
@@ -133,8 +156,8 @@ REVIEW_CATEGORIES = {
     ),
     "client": ReviewCategory(
         "Client resolution", "orange", ":material/domain:",
-        "No client is named on page 1, or the named client differs from the contract family. Confirm the client, "
-        "or add the name to config/clients.json.",
+        "No client is named on page 1 or in the document's introduction, or the named client differs from the "
+        "contract family. Confirm the client, or add the name to config/clients.json.",
     ),
     "link": ReviewCategory(
         "Unresolved relationship", "violet", ":material/link_off:",
@@ -163,16 +186,16 @@ CATEGORIES_BY_LABEL = {c.label: c for c in [*REVIEW_CATEGORIES.values(), OTHER_C
 # (pattern on the reason after its prefix, issue shared by similar reasons, detail of this reason)
 _REASONS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"(?P<f>\w+)"), "Missing {f}", "Missing {f}"),
-    (re.compile(r"no client named.*"), "No client named on page 1",
-     "No client named on page 1 or by its contract family"),
+    (re.compile(r"no client named.*"), "No client named on page 1 or in the introduction",
+     "No client named on page 1, in the introduction or by its contract family"),
     (re.compile(r"the document names '(?P<n>.+?)'.*belongs to (?P<c>\S+?);.*"),
      "Client differs from its contract family", "Names {n}, but its contract family belongs to {c}"),
     (re.compile(r"cites a parent agreement that was not found \((?P<t>.+)\)"),
      "Cited parent agreement not uploaded", "Cited parent not uploaded: {t}"),
     (re.compile(r"ambiguous parent match.*"), "Ambiguous parent agreement",
      "More than one uploaded agreement fits the cited parent"),
-    (re.compile(r"amendment without a parent agreement.*"), "Amendment without a parent",
-     "Amendment that cites no parent agreement"),
+    (re.compile(r"(?P<d>amendment|change request|termination letter) without a parent agreement.*"),
+     "{d} without a parent", "{d} that cites no parent agreement"),
     (re.compile(r"document type (?P<k>\w+).*"), "Unrecognised document type",
      "Classified as {k}; confirm the document type"),
     (re.compile(r"failed.*"), "Processing failed", "Processing failed"),
@@ -374,6 +397,7 @@ def parse_reason(raw: str) -> tuple[str, str, str]:
                 "p": lambda v: f"{float(v):.0%}",
                 "f": humanize_field,
                 "k": lambda v: f"'{TYPE_LABELS.get(v, v)}'",
+                "d": str.capitalize,
             }
             values = {key: formatters.get(key, str)(value) for key, value in match.groupdict().items()}
             return category, issue.format(**values), detail.format(**values)
@@ -575,15 +599,29 @@ class Kpis:
     review: int
     straight_through: int
     ocr: int
-    avg_confidence: float | None
-    high_confidence: float | None  # share of scored documents at 90% or more
+    avg_classification: float | None
+    high_classification: float | None  # share of scored documents at 90% or more
+    avg_extraction: float | None
+    high_extraction: float | None  # share of scored documents at 90% or more
     latest_run: date | None
     latest_total: int
     latest_review: int
+    parent_only: int  # flagged documents left out of `review`: their only open issue is the parent link
+
+
+PARENT_ONLY = [REVIEW_CATEGORIES["link"].label]
+
+
+def awaiting_review(docs: pd.DataFrame) -> pd.Series:
+    """Documents in the review queue for more than their parent link. A missing or uncertain parent (the link:
+    reasons) alone does not count: it resolves once the parent agreement is uploaded or picked in Human review."""
+    return docs["needs_review"] & docs["review_categories"].map(lambda c: list(c) != PARENT_ONLY)
 
 
 def kpis(docs: pd.DataFrame, tz: str) -> Kpis:
-    confidence = docs["extraction_confidence"].dropna()
+    classification = docs["classification_confidence"].dropna()
+    extraction = docs["extraction_confidence"].dropna()
+    awaiting = awaiting_review(docs)
     extracted = docs["extracted_at"].dt.tz_convert(tz)
     latest = extracted.max()
     in_latest = (extracted.dt.normalize() == latest.normalize()) if pd.notna(latest) else extracted.notna() & False
@@ -591,14 +629,17 @@ def kpis(docs: pd.DataFrame, tz: str) -> Kpis:
         total=len(docs),
         processed=int(docs["processing_status"].eq("SUCCESS").sum()),
         failed=int(docs["processing_status"].eq("FAILED").sum()),
-        review=int(docs["needs_review"].sum()),
+        review=int(awaiting.sum()),
         straight_through=int(docs["status"].eq(STATUS_PROCESSED).sum()),
         ocr=int(docs["ocr_used"].sum()),
-        avg_confidence=float(confidence.mean()) if len(confidence) else None,
-        high_confidence=float((confidence >= 0.9).mean()) if len(confidence) else None,
+        avg_classification=float(classification.mean()) if len(classification) else None,
+        high_classification=float((classification >= 0.9).mean()) if len(classification) else None,
+        avg_extraction=float(extraction.mean()) if len(extraction) else None,
+        high_extraction=float((extraction >= 0.9).mean()) if len(extraction) else None,
         latest_run=latest.date() if pd.notna(latest) else None,
         latest_total=int(in_latest.sum()),
-        latest_review=int((in_latest & docs["needs_review"]).sum()),
+        latest_review=int((in_latest & awaiting).sum()),
+        parent_only=int((docs["needs_review"] & ~awaiting).sum()),
     )
 
 
@@ -666,36 +707,41 @@ def intake_timeline(docs: pd.DataFrame, interval: str, tz: str) -> tuple[pd.Data
 
 def kpi_trends(docs: pd.DataFrame, tz: str) -> dict[str, list[float]]:
     """KPI sparklines per automatic intake bucket: running totals of documents ingested and processed, new
-    reviews and failures per bucket, and the running average extraction confidence in percent."""
-    keys = ("total", "processed", "review", "failed", "confidence")
+    reviews and failures per bucket, and the running average classification and extraction confidence in percent."""
+    scores = {"classification": "classification_confidence", "extraction": "extraction_confidence"}
+    keys = ("total", "processed", "review", "failed", *scores)
     local = docs["uploaded_at"].dt.tz_convert(tz).dt.tz_localize(None)
     valid = local.notna()
     if not valid.any():
         return {key: [] for key in keys}
     span = local[valid].max() - local[valid].min()
     freq = next((f for limit, f, _ in _AUTO_BUCKETS if span <= limit), "M")
-    confidence = docs.loc[valid, "extraction_confidence"]
     frame = pd.DataFrame({
         "bucket": _bucket(local[valid], freq),
         "total": 1,
         "processed": docs.loc[valid, "processing_status"].eq("SUCCESS").astype(int),
-        "review": docs.loc[valid, "needs_review"].astype(int),
+        "review": awaiting_review(docs.loc[valid]).astype(int),
         "failed": docs.loc[valid, "processing_status"].eq("FAILED").astype(int),
-        "scored": confidence.notna().astype(int),
-        "confidence_sum": confidence.fillna(0.0),
     })
+    for key, column in scores.items():
+        confidence = pd.to_numeric(docs.loc[valid, column], errors="coerce")
+        frame[f"{key}_scored"] = confidence.notna().astype(int)
+        frame[f"{key}_sum"] = confidence.fillna(0.0)
     step = {"W": "W-MON", "M": "MS"}.get(freq, freq)
     grouped = frame.groupby("bucket").sum()
     grouped = grouped.reindex(pd.date_range(grouped.index.min(), grouped.index.max(), freq=step), fill_value=0)
     running = grouped.cumsum()
-    average = (running["confidence_sum"] / running["scored"].where(running["scored"] > 0) * 100).dropna()
-    return {
+    trends = {
         "total": [int(v) for v in running["total"]],
         "processed": [int(v) for v in running["processed"]],
         "review": [int(v) for v in grouped["review"]],
         "failed": [int(v) for v in grouped["failed"]],
-        "confidence": [round(float(v), 1) for v in average],
     }
+    for key in scores:
+        scored = running[f"{key}_scored"]
+        average = (running[f"{key}_sum"] / scored.where(scored > 0) * 100).dropna()
+        trends[key] = [round(float(v), 1) for v in average]
+    return trends
 
 
 def pipeline_coverage(docs: pd.DataFrame) -> pd.DataFrame:
@@ -884,6 +930,7 @@ INVERSE_RELATIONSHIP_LABELS = {
     "AMENDS": "Amended by",
     "AMENDS_AND_RESTATES": "Amended and restated by",
     "RENEWS": "Renewed by",
+    "TERMINATES": "Terminated by",
     "ADDENDUM_TO": "Has addendum",
     "ISSUED_UNDER": "Governs",
     "VERSION_OF": "Later version of",

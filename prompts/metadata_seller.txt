@@ -54,12 +54,12 @@ Example 3: "STATEMENT OF WORK 2 FOR EQECAT CONSULTING SERVICES"
 If not stated in this document: null - never guess.
 
 agreement_type (Field 3 - Agreement Type) | type: text | source of truth: Document
-Description: The category of THIS document, such as a Master Agreement, Amendment, Statement of Work (SOW) or NDA. Classify the document itself, not the agreement it refers to: an amendment to an SOW is an 'Amendment'. Use one of these values when it fits: 'Master Agreement', 'Statement of Work', 'Order Form', 'Schedule', 'Amendment', 'NDA', 'Addendum'; otherwise the document's own label.
+Description: The category of THIS document: its Salesforce Agreement Type. Classify the document itself, not the agreement it refers to: an amendment to an SOW is an 'Amendment'. Use exactly one of these values: 'Master Service Agreement', 'Master License Agreement', 'Master Portal/Platform Agreement', 'Service Agreement', 'Agreement For Service', 'License Agreement', 'End User Agreement', 'Strategic Alliance', 'MSA+SOW', 'AFS+SOW', 'SOW (Statement of Work)', 'Work Order', 'Schedule', 'Order Form', 'Government Purchase Orders', 'Amendment', 'Addendum', 'Evaluation Agreement', 'NDA' (one-way), 'MNDA (Master NDA)' (mutual or master NDA), 'MNDA + Eval', 'Certificate of Destruction', 'Letter of Understanding', 'Letter (Other)'; 'Others' when none fits.
 Where to look: Contract title; first paragraph, preamble / opening section.
 Example 1: "AMENDMENT 1 TO STATEMENT OF WORK 2 EQECAT RQE" -> "Amendment"
-Example 2: "Master Software License and Services Agreement" -> "Master Agreement"
-Example 3: "STATEMENT OF WORK 2 FOR EQECAT CONSULTING SERVICES" -> "Statement of Work"
-Example 4: "Mutual Non-Disclosure Agreement" -> "NDA"
+Example 2: "Master Software License and Services Agreement" -> "Master License Agreement"
+Example 3: "STATEMENT OF WORK 2 FOR EQECAT CONSULTING SERVICES" -> "SOW (Statement of Work)"
+Example 4: "Mutual Non-Disclosure Agreement" -> "MNDA (Master NDA)"
 If not stated in this document: null - never guess.
 
 brand_pillar (Field 19 - Brand Pillar) | type: text | source of truth: Entire Deal / IEV

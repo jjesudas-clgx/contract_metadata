@@ -7,17 +7,23 @@
   "own_entities": ["corelogic", "core logic", "cotality", "credco", "eqecat"],
   "cluster_by": ["client_id", "counterparty_key", "document_type"],
   "document_types": [
-    {"code": "MSA", "label": "MSA", "description": "Master services/supplier agreement governing later SOWs or orders."},
-    {"code": "SOW", "label": "SOW", "description": "Statement of work, event/project proposal or work order signed under (or alongside) a master agreement."},
+    {"code": "MSA", "label": "MSA", "description": "MSA: master services/supplier agreement governing later SOWs, schedules or orders."},
     {"code": "SOFTWARE_LICENSE", "label": "Software License Agreement", "description": "Software license agreement (on-premise or term license)."},
-    {"code": "SAAS_SUBSCRIPTION", "label": "SaaS Agreement", "description": "SaaS / cloud subscription agreement or subscription terms."},
-    {"code": "AMENDMENT", "label": "Amendment", "description": "Amends, extends, renews or amends-and-restates an earlier vendor agreement."},
-    {"code": "NDA", "label": "NDA", "description": "Non-disclosure / confidentiality agreement."},
-    {"code": "ORDER_FORM", "label": "Order Form / Quote", "description": "Vendor order form, quote or purchase order terms."},
-    {"code": "ADDENDUM", "label": "Addendum / Exhibit", "description": "Addendum, exhibit, DPA or general conditions incorporated into another agreement (e.g. AIA A201)."},
-    {"code": "OTHER", "label": "Other", "description": "Any other vendor agreement (e.g. construction contract AIA A102)."}
+    {"code": "SAAS_SUBSCRIPTION", "label": "Subscription Agreement", "description": "Subscription Agreement: SaaS, cloud, data or content subscription agreement or subscription terms."},
+    {"code": "SOW", "label": "SOW", "description": "SOW: statement of work, work or task order, or signed event/project proposal issued under (or alongside) a master agreement."},
+    {"code": "SCHEDULE", "label": "Schedule", "description": "A document whose own title calls it a Schedule (e.g. 'Schedule 9 Insurance Requirements', 'Schedule A-2 to the Master Services Agreement', 'Services Schedule'), issued under or attached to a master agreement."},
+    {"code": "ORDER_FORM", "label": "Order Form", "description": "Order Form: vendor order form, quote or purchase order terms."},
+    {"code": "CHANGE_REQUEST", "label": "Change Request", "description": "Change Request: a document whose own title calls it a change request, change order or change request document (CRD), changing the scope, fees or terms of a SOW, order or agreement."},
+    {"code": "AMENDMENT", "label": "Amendment", "description": "Amends, extends, renews or amends-and-restates an earlier vendor agreement, SOW, schedule or order (unless titled a change request)."},
+    {"code": "ADDENDUM", "label": "Addendum", "description": "Addendum, attachment, rider, DPA, BAA or general conditions incorporated into another agreement (e.g. AIA A201)."},
+    {"code": "EXHIBIT", "label": "Exhibit", "description": "Exhibit: a separate document whose own title calls it an Exhibit (or Exhibits) to another agreement."},
+    {"code": "APPENDIX", "label": "Appendix", "description": "Appendix: a separate document whose own title calls it an Appendix or Annex to another agreement."},
+    {"code": "NDA", "label": "NDA", "description": "NDA: one-way or mutual non-disclosure / confidentiality agreement."},
+    {"code": "TERMINATION_LETTER", "label": "Termination Letter", "description": "Termination Letter: letter, notice or short agreement that terminates, cancels or does not renew an agreement, order or support/services."},
+    {"code": "NON_CONTRACT", "label": "NA", "description": "NA: not an agreement or part of one, e.g. an invoice, certificate of insurance, W-9 or other tax form, SOC/audit report, security questionnaire, or an unsigned proposal or presentation."},
+    {"code": "OTHER", "label": "Others", "description": "Others: any other vendor agreement (e.g. construction contract AIA A102, lease, engagement letter)."}
   ],
-  "relationship_types": ["AMENDS", "AMENDS_AND_RESTATES", "RENEWS", "ISSUED_UNDER", "ADDENDUM_TO", "VERSION_OF", "RELATED_TO"],
+  "relationship_types": ["AMENDS", "AMENDS_AND_RESTATES", "RENEWS", "TERMINATES", "ISSUED_UNDER", "ADDENDUM_TO", "VERSION_OF", "RELATED_TO"],
   "field_sets": {
     "relationship": ["agreement_name", "vendor_name", "agreement_effective_date", "fully_executed_date"]
   },
@@ -97,7 +103,10 @@
      "instructions": "Only if printed (PR/PO/Requisition number)."}
   ],
   "not_applicable": {
-    "NDA": ["contract_value", "currency", "fee_type", "auto_renewal_term", "expiration_notice", "pr_number", "ai_approval_ticket", "bu_code_cost_centre"]
+    "NDA": ["contract_value", "currency", "fee_type", "auto_renewal_term", "expiration_notice", "pr_number", "ai_approval_ticket", "bu_code_cost_centre"],
+    "NON_CONTRACT": ["subtype", "location", "agreement_effective_date", "agreement_end_date", "auto_renewal_term", "fully_executed_date",
+                     "expiration_notice", "contract_value", "currency", "fee_type", "requestor", "vendor_signatory_email",
+                     "corelogic_signatory", "bu_code_cost_centre", "bu_poc", "ai_approval_ticket", "pr_number"]
   },
   "review_rules": {
     "min_classification_confidence": 0.8,

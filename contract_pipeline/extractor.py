@@ -1,9 +1,9 @@
 """Stage 1: one file -> one result row (classification, Job Aid fields, client name, identifiers, citations).
 
 Up to three LLM calls per file: classification and extraction (the client name, identifiers, citations and the
-"relationship" fields used for linking) read page 1 or every page (--pages); with the full field set, the Job Aid
-metadata call (metadata.py) then reads the whole document for every Job Aid field, and its answer takes precedence
-over the extraction call's.
+"relationship" fields used for linking) read page 1, or up to the document's introduction when it starts on a later
+page (parse.leading_pages), or every page (--pages); with the full field set, the Job Aid metadata call (metadata.py)
+then reads the whole document for every Job Aid field, and its answer takes precedence over the extraction call's.
 
 No BigQuery access here. The result is the document-table row plus cited_references (what the document says it
 amends, is issued under, ...). The linker (stage 2) resolves the client name to client_id, turns the citations into
@@ -23,7 +23,7 @@ from .llm import LLMClient
 from .metadata import map_answer
 from .normalize import (coerce, counterparty_aliases, counterparty_key, is_empty, is_own_entity, legal_name_key,
                         normalize_currency, normalize_payment_terms, to_date, to_int, to_str, verify_quote)
-from .parse import ParsedDocument, parse_bytes
+from .parse import ParsedDocument, leading_pages, parse_bytes
 from .prompts import prompt_version
 from .schema import EXECUTION_STATUSES, table_columns
 
@@ -156,9 +156,9 @@ def _clean_reference(cfg: SideConfig, ref: dict) -> dict | None:
 
 def _client(cfg: SideConfig, item: dict | None, doc: ParsedDocument, doc_id: str
             ) -> tuple[dict, dict, float | None, list[str]]:
-    """The client as written on page 1 (the linker turns it into client_id): (client_name and client_name_source,
+    """The client as the document names it (the linker turns it into client_id): (client_name and client_name_source,
     provenance entry, confidence, review reasons). A name that is not a company name, is one of our own entities or
-    was found after page 1 is ignored."""
+    was found after the page where the introduction starts (page 1 when no introduction was found) is ignored."""
     item = item or {}
     name = to_str(item.get("name"))
     page, quote, conf = to_int(item.get("page")), to_str(item.get("quote")), _conf(item.get("confidence"))
@@ -169,8 +169,9 @@ def _client(cfg: SideConfig, item: dict | None, doc: ParsedDocument, doc_id: str
             why = "not a name"
         elif is_own_entity(key, cfg.own_entities):
             why = "a CoreLogic/Cotality entity"
-        elif page is not None and page != 1:
-            why = f"found on page {page}, not page 1"
+        elif page is not None and page > (doc.intro_page or 1):
+            why = f"found on page {page}, after the introduction (page {doc.intro_page})" if doc.intro_page else \
+                f"found on page {page}, not page 1"
     if not name or why:
         reasons = [f"field: client_name {name!r} ignored: {why}"] if why else []
         return {"client_name": None, "client_name_source": None}, provenance("client_name", "NOT_FOUND"), None, reasons
@@ -191,13 +192,14 @@ def process_document(cfg: SideConfig, data: bytes, file_name: str, *, llm: LLMCl
                      uploaded_at: str | None = None, first_page_only: bool = False, now: str | None = None
                      ) -> tuple[dict, ParsedDocument | None]:
     """Returns (row, parsed document). data is the whole original file; first_page_only makes the classification
-    and extraction calls read only its page 1 (the metadata call always reads every page).
+    and extraction calls read only its leading pages: page 1, or up to the introduction (parse.leading_pages). The
+    metadata call always reads every page.
     An unparseable file or a failed LLM call (e.g. a guardrail block) gives a FAILED row with the reason."""
     now = now or utcnow()
     common = dict(source_uri=source_uri, uploaded_at=uploaded_at, llm=llm, first_page_only=first_page_only, now=now)
     try:
-        doc = parse_bytes(data, file_name, first_page_only=first_page_only)
-        full = parse_bytes(data, file_name) if cfg.metadata_call and doc.first_page_only else doc
+        full = parse_bytes(data, file_name)
+        doc = leading_pages(full) if first_page_only else full
     except Exception as exc:  # unsupported / corrupt file: keep it visible in the table for review
         return failed_row(cfg, data, file_name, f"parse: {exc}", **common), None
     try:

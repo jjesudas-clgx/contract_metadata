@@ -1,4 +1,5 @@
-"""Knowledge graph explorer: how a client's contracts, or one contract family, fit together."""
+"""Contract relationships (the knowledge graph explorer): how a client's contracts, or one contract family, fit
+together."""
 from __future__ import annotations
 
 from typing import Any
@@ -195,7 +196,7 @@ def overview_panel(view: graph.GraphView) -> None:
 # ------------------------------------------------------------------ page
 tz = components.display_tz()
 actions = components.page_header(
-    "Knowledge graph explorer",
+    "Contract relationships",
     ":material/hub:",
     "How contracts amend, extend and supersede each other, and which cited agreements are missing",
 )

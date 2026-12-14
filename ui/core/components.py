@@ -143,7 +143,7 @@ def open_review(doc: pd.Series | dict[str, Any]) -> None:
 
 
 def open_family(doc: pd.Series | dict[str, Any]) -> None:
-    """Open a document's contract family in the knowledge graph explorer."""
+    """Open a document's contract family on the Contract relationships page."""
     st.switch_page(GRAPH_PAGE, query_params=link_params(
         str(doc["side"]), focus=graph.FOCUS_DOCUMENT, document=str(doc["doc_option"])))
 

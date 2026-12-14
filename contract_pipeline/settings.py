@@ -19,8 +19,8 @@ DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULTS = {
     "litellm_api_base": "",
     "litellm_api_key": "",
-    "litellm_model": "gemini-3.8-flash-genaicenter-us",
-    "litellm_reasoning_effort": "low",
+    "litellm_model": "gemini-4-argon-genaicenter-us",
+    "litellm_reasoning_effort": "medium",
     "bq_project": "clgx-docintdisco-app-reg-79bd",
     "bq_dataset": "contract_metadata",
     "bq_location": "US",

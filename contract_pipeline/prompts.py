@@ -15,7 +15,9 @@ from .config import SideConfig
 from .parse import ParsedDocument
 from .settings import PROMPTS_DIR
 
-PROMPT_VERSION = "v3"  # v3: field set 'all' = the Job Aid metadata call (metadata.py) + relationship-field extraction
+PROMPT_VERSION = "v6"  # v6: Salesforce / vendor picklist document types and the TERMINATES relationship; v5: SCHEDULE
+# type (a document titled Schedule is no longer SOW); v4: a first-page run reads up to the introduction when page 1
+# doesn't hold it (parse.py)
 CLASSIFICATION_TEXT_LIMIT = 60_000  # characters of page text sent to the classifier
 _PARTY = {"seller": "customer (sell-side)", "vendor": "third-party vendor (buy-side)"}
 _PAGE_MODES = {True: "first-page", False: "full-document"}
@@ -47,9 +49,12 @@ def field_set_of(version: str | None) -> str | None:
 
 
 def _page_scope_note(doc: ParsedDocument, task: str) -> str:
+    """What a first-page run provides: page 1, or the pages up to the introduction (parse.leading_pages)."""
     if not doc.first_page_only:
         return ""
     total = f" (the full document has {doc.total_pages} pages)" if doc.total_pages else ""
+    if doc.page_count > 1:
+        return render(f"introduction_{task}", last_page=doc.page_count, page_total=total) + "\n\n"
     return render(f"first_page_{task}", page_total=total) + "\n\n"
 
 

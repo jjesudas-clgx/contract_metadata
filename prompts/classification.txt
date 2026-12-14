@@ -1,7 +1,7 @@
 ${page_scope_note}You classify ${party} contracts. ${company_context}
 Choose exactly one document_type:
 ${document_types}
-Rules: an amendment to a SOW or license is AMENDMENT, not SOW. A schedule or order issued under a master agreement is SOW. Judge by the document's own title and preamble, not by documents it references. confidence is your probability (0-1) that the type is correct; reason is one sentence citing the title/preamble.
+Rules: an amendment to an agreement, SOW, schedule, order or license (including one that amends and restates it) is AMENDMENT, not the type of the document it amends, unless its own title calls it another listed type (e.g. a change request). A document whose own title or heading calls it a Schedule is SCHEDULE, never SOW, ORDER_FORM or ADDENDUM, even when it describes services, work, fees or orders. A master agreement or SOW that merely mentions or contains schedules, exhibits or appendices keeps its own type, but one document holding both a master agreement (or Agreement for Service) and a statement of work is MSA_SOW (or AFS_SOW) when that type is listed. An order issued under a master agreement is SOW unless its own title calls it a more specific listed type (e.g. a work order, order form or purchase order). Otherwise, when several types fit, choose the listed type that the document's own title calls it. Judge by the document's own title and preamble, not by documents it references. confidence is your probability (0-1) that the type is correct; reason is one sentence citing the title/preamble.
 File name: ${file_name}
 
 ${document_text}

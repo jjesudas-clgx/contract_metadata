@@ -48,7 +48,8 @@ EDITABLE_TYPES = ("string", "number", "date", "integer", "boolean", "string_list
 NOT_STATED = "Not stated"
 _BOOL_OPTIONS = ["Yes", "No"]
 _MIN_DATE, _MAX_DATE = date(1950, 1, 1), date(2100, 12, 31)
-_TYPE_RELATIONSHIP = {"AMENDMENT": "AMENDS", "ADDENDUM": "ADDENDUM_TO"}
+_TYPE_RELATIONSHIP = {"AMENDMENT": "AMENDS", "CHANGE_REQUEST": "AMENDS", "ADDENDUM": "ADDENDUM_TO",
+                      "EXHIBIT": "ADDENDUM_TO", "APPENDIX": "ADDENDUM_TO", "TERMINATION_LETTER": "TERMINATES"}
 
 QUEUE_AWAITING = "Awaiting review"
 QUEUE_DECIDED = "Approved or rejected"
@@ -86,8 +87,8 @@ _SECTION_ORDER = {name: i for i, name in enumerate(_SECTION_OF)}
 # client_name is not a Job Aid field, but reviewers correct it like one: the linker resolves the client from it.
 CLIENT_NAME = FieldSpec(
     no="", name="client_name", label="Client name as written", type="string", scope="DOCUMENT", inherit=False,
-    description="The client as page 1 names it, in the parties clause or the opening block. The linker resolves the "
-                "client from it unless a reviewer sets the client.",
+    description="The client as the document names it, in the parties clause of its introduction or the opening block "
+                "of page 1. The linker resolves the client from it unless a reviewer sets the client.",
     instructions="",
 )
 
@@ -224,16 +225,19 @@ def discard(document_id: str) -> None:
 
 def scope_text(rv: Review) -> str:
     """Which field set and pages the extraction covered, e.g. 'Relationship field set, read from page 1'. From prompt
-    v3 the full field set includes the Job Aid metadata call, which reads every page even in a first-page run."""
+    v3 the full field set includes the Job Aid metadata call, which reads every page even in a first-page run; from v4
+    a first-page run also reads the pages before the document's introduction when it starts after page 1."""
     version = rv.row.get("prompt_version") or ""
     field_set = field_set_of(version) or ALL_FIELDS
     name = "Full" if field_set == ALL_FIELDS else field_set.replace("_", " ").capitalize()
     if "-full-document-" in version:
         return f"{name} field set, read from every page"
-    release = re.match(r"v(\d+)-", version)
-    if field_set == ALL_FIELDS and release and int(release.group(1)) >= 3:
-        return f"{name} field set: Job Aid metadata read from every page, link fields from page 1"
-    return f"{name} field set, read from page 1"
+    match = re.match(r"v(\d+)-", version)
+    release = int(match.group(1)) if match else 0
+    pages = "page 1 up to the introduction" if release >= 4 else "page 1"
+    if field_set == ALL_FIELDS and release >= 3:
+        return f"{name} field set: Job Aid metadata read from every page, link fields from {pages}"
+    return f"{name} field set, read from {pages}"
 
 
 def unextracted(rv: Review) -> list[FieldSpec]:
