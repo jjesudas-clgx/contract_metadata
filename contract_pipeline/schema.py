@@ -58,13 +58,19 @@ def _common_head(counterparty_source: str, party: str) -> list[dict]:
             "(set by a reviewer; kept on relink and re-extraction; client_id NULL = no client) | NULL (no client)."),
         col("file_name", "STRING", "Path of the file relative to the side's input folder."),
         col("gcs_uri", "STRING", "URI of the original file (file:/// for local input)."),
-        col("file_type", "STRING", "pdf | docx | doc"),
+        col("file_type", "STRING", "The format, detected from the file's content: pdf | docx | doc | msg (an Outlook "
+            "email, read with its attachments) | tiff | png | jpeg | gif | bmp | webp (an image: a scanned page per "
+            "frame)."),
         col("file_size_bytes", "INT64", "Size of the uploaded file in bytes."),
         col("page_count", "INT64", "Pages of the original file (a legacy .doc is converted to PDF first). A .docx counts "
-            "as 1 page because Word files have no fixed pages. First-page runs (prompt_version '*-first-page-*') read "
-            "page 1 only, or from v4 up to the introduction when it starts on a later page (e.g. after a cover page)."),
-        col("ocr_used", "BOOL", "True when one or more pages had no text layer and Gemini read the page images (or a "
-            "Gemini transcription of them, for scans too large to attach)."),
+            "as 1 page because Word files have no fixed pages. An Outlook email counts the pages of its text and of its "
+            "attachments; an image counts a page per frame (only a TIFF has several). First-page runs (prompt_version "
+            "'*-first-page-*') read page 1 only, or from v4 up to the introduction when it starts on a later page (e.g. "
+            "after a cover page); an email's first-page run reads its own pages and its attachments up to the "
+            "introduction (at least their first page)."),
+        col("ocr_used", "BOOL", "True when one or more pages were scans (no text layer, or a page image under only the "
+            "text an e-signature tool adds) and Gemini read the page images (or a Gemini transcription of them, for "
+            "scans too large to attach)."),
         col("uploaded_at", "TIMESTAMP", "Last-modified time of the original file."),
         col("first_page_text", "STRING", "Text of page 1 (classification audit and version matching)."),
         col("document_text_uri", "STRING", "gs:// URI of the page-tagged text extracted by the cloud pipeline; NULL for "

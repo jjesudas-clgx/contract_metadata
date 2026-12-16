@@ -107,10 +107,10 @@ read less data.
 | --- | --- | --- |
 | `file_name` | STRING | Path of the file relative to the side's folder: `<CONTRACTS_BUCKET>/<side>_data/` (`seller_data/`, `vendor_data/`), or the local input folder for a `--source local` run. |
 | `gcs_uri` | STRING | Location of the original file: its `gs://` path in the contracts bucket, from which the UI reads it. A `--source local` run stores a `file:///` path; the UI then reads `<CONTRACTS_BUCKET>/<side>_data/<file_name>`. |
-| `file_type` | STRING | `pdf`, `docx` or `doc`. |
+| `file_type` | STRING | The file's format, detected from its content (so a misnamed file gets its real format): `pdf`, `docx`, `doc`, `msg` (an Outlook email, read with its attachments) or an image: `tiff`, `png`, `jpeg`, `gif`, `bmp` or `webp`. |
 | `file_size_bytes` | INT64 | Size of the file in bytes. |
-| `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). First-page runs read page 1, or up to the introduction when it starts on a later page, whatever this number. |
-| `ocr_used` | BOOL | TRUE when a page that was read has no text layer (a scan), so the model read the page image (or, for a scan too large to attach, a model transcription of it). The metadata extraction reads every page. |
+| `page_count` | INT64 | Pages in the original file (a `.docx` counts as 1). An Outlook email counts the pages of its text (the header, the list of attachments and the body) followed by the pages of its attachments; an image counts a page per frame (only a TIFF, such as a multi-page fax, has several). First-page runs read page 1, or up to the introduction when it starts on a later page, whatever this number; for an email, its own pages and its attachments up to the introduction (at least their first page). |
+| `ocr_used` | BOOL | TRUE when a page that was read is a scan, so the model read the page image (or, for a scan too large to attach, a model transcription of it). A page is a scan when it has (almost) no text layer, or when one image covers at least half of it and its text is short (under 500 characters, e.g. only the signer's name, title and date that DocuSign adds over a scanned page). The metadata extraction reads every page. |
 | `uploaded_at` | TIMESTAMP | Last-modified time of the original file. |
 | `first_page_text` | STRING | Text of page 1. Kept to audit the classification and to recognise copies of the same document (a draft and the signed copy). NULL when page 1 is a scan without text. |
 | `document_text_uri` | STRING | Reserved for the cloud pipeline: `gs://` location of the full extracted text. Always NULL for the current local runs. |
@@ -450,8 +450,8 @@ The codes follow the Salesforce Agreement Type picklist (sell side) and the vend
 | `SCHEDULE` | both | A document whose own title calls it a Schedule (e.g. "Schedule 9 Insurance Requirements", "Schedule CW507459 to the Master Services Agreement"), issued under or attached to a master agreement. Never `SOW`, `ORDER_FORM` or `ADDENDUM`; an amendment of a schedule is `AMENDMENT`. |
 | `ORDER_FORM` | both | Order form, quote or purchase order (seller: not from a government agency). |
 | `GOVERNMENT_PO` | seller | Government Purchase Orders: purchase, delivery or task order from a federal, state, county or city agency. |
-| `CHANGE_REQUEST` | vendor | Change Request: a document titled change request, change order or CRD that changes a SOW, order or agreement. Flagged for review when it links to no parent. |
-| `AMENDMENT` | both | Amends, extends, renews or amends and restates an earlier agreement, SOW, schedule or order. Flagged for review when it links to no parent. |
+| `CHANGE_REQUEST` | vendor | Change Request: a document titled change request, change order or CRD that changes a SOW, order or agreement. |
+| `AMENDMENT` | both | Amends, extends, renews or amends and restates an earlier agreement, SOW, schedule or order. |
 | `ADDENDUM` | both | Addendum or attachment incorporated into another agreement (seller: also exhibits; vendor: also riders, DPAs, BAAs and general conditions). |
 | `EXHIBIT` | vendor | Exhibit: a separate document titled Exhibit to another agreement. |
 | `APPENDIX` | vendor | Appendix: a separate document titled Appendix or Annex to another agreement. |
@@ -462,7 +462,7 @@ The codes follow the Salesforce Agreement Type picklist (sell side) and the vend
 | `CERTIFICATE_OF_DESTRUCTION` | seller | Certificate of Destruction: certifies that confidential information or data was returned or destroyed. |
 | `LETTER_OF_UNDERSTANDING` | seller | Letter of Understanding: letter of understanding or intent, or a letter agreement. |
 | `LETTER` | seller | Letter (Other): any other letter, e.g. a consent, waiver, notice, termination or non-renewal letter. |
-| `TERMINATION_LETTER` | vendor | Termination Letter: letter, notice or short agreement that terminates, cancels or does not renew an agreement, order or service. Flagged for review when it links to no parent. |
+| `TERMINATION_LETTER` | vendor | Termination Letter: letter, notice or short agreement that terminates, cancels or does not renew an agreement, order or service. |
 | `NON_CONTRACT` | vendor | NA: not an agreement or part of one (an invoice, certificate of insurance, tax form, audit report, questionnaire or unsigned proposal). Only `agreement_name` and `vendor_name` apply. |
 | `OTHER` | both | Others: any other agreement. Always flagged for review. |
 
@@ -497,7 +497,7 @@ relationship *to-document*.
 | --- | --- |
 | `MATCHED` | One uploaded document fits the citation (score 0.5 or more). |
 | `AMBIGUOUS` | More than one document fits almost equally well; the best one is used, and the document is flagged for review when it becomes its parent. |
-| `UNMATCHED` | No uploaded document fits, usually because the cited agreement has not been uploaded. It is matched automatically once it is. |
+| `UNMATCHED` | No uploaded document fits, usually because the cited agreement has not been uploaded. It is matched automatically once it is. Not a review reason. |
 
 ### client_match
 
@@ -561,11 +561,11 @@ Each entry in `review_reasons` starts with its category:
 | `client:` | No client was found; the document names another client than its family; a name matches two registered clients; or a reviewer's parent belongs to another client. | `client: no client named in the introduction or the opening block of page 1, nor by its contract family` |
 | `field:` | A value's confidence is below 0.7, its quote was not found in the text, or a client name was ignored (found after the introduction's page, a Cotality entity, or not a name). | `field: low confidence agreement_name (0.6)` |
 | `missing:` | A required field is empty (seller: `agreement_name`, `account`, `agreement_effective_date`; vendor: `agreement_name`, `vendor_name`, `agreement_effective_date`). | `missing: agreement_effective_date` |
-| `link:` | The document cites a parent that is not uploaded, is an amendment, change request or termination letter without a parent, has an ambiguous parent match, or its parent is not in the table; or a candidate parent was rejected (it would create a loop or join two clients). | `link: cites a parent agreement that was not found (Master Services Agreement dated 2018-08-16)` |
+| `link:` | The parent match is ambiguous (more than one uploaded agreement fits the citation), or a candidate parent was rejected (it would create a loop or join two clients). A parent that is not uploaded, or no parent at all, is not a review reason. | `link: ambiguous parent match - more than one agreement fits the citation` |
 | `processing:` | The file could not be processed; see `error_message`. | `processing: failed - see error_message` |
 
 The `client:`, `missing:` and `link:` reasons are recomputed on every link run, so they disappear by themselves once
-the problem is solved (for example when the missing parent agreement is uploaded).
+the problem is solved (for example when a reviewer sets the client or picks the parent).
 
 ## Which column to use
 

@@ -14,6 +14,8 @@ import streamlit as st
 
 from core import charts, components, data, documents, review
 from core.components import card_header, date_text, facts, md
+from contract_pipeline.parse import IMAGE_KINDS  # noqa: E402 - core.data puts the project root on sys.path
+from contract_pipeline.pipeline import SUFFIXES  # noqa: E402
 
 ROW = [0.76, 0.24]
 # Column widths in pixels that fit the table card without scrolling sideways on a 1600 px wide window
@@ -30,7 +32,7 @@ DATE_BOUNDS = (date(1970, 1, 1), date(2099, 12, 31))
 STATUSES = [*data.STATUS_ORDER, data.STATUS_QUEUED]
 STATUS_BADGES: dict[str, Any] = {**charts.STATUS_COLORS, data.STATUS_QUEUED: "violet"}
 SIDE_CODES = {label: code for code, label in data.SIDES.items()}
-UPLOAD_TYPES = ["pdf", "docx", "doc"]
+UPLOAD_TYPES = sorted(suffix.lstrip(".") for suffix in SUFFIXES)
 FILTER_DEFAULTS: dict[str, Any] = {
     "repo_search": "",
     "repo_types": [],
@@ -214,6 +216,9 @@ def kpi_row(docs: pd.DataFrame) -> None:
     sizes = pd.to_numeric(docs["file_size_bytes"], errors="coerce")
     kinds = docs["file_type"].fillna(docs["file_label"].str.rsplit(".", n=1).str[-1]).str.lower()
     word = int(kinds.isin(["docx", "doc"]).sum())
+    email = int(kinds.eq("msg").sum())
+    image = int(kinds.isin(["tif", "jpg", *IMAGE_KINDS]).sum())
+    split = {"PDF": files - word - email - image, "Word": word, "email": email, "image": image}
     scanned = int(docs["ocr_used"].sum())
     families = docs.loc[docs["family_size"] > 1, "root_document_id"].nunique()
     superseded = int((~docs["is_latest_version"]).sum())
@@ -221,8 +226,9 @@ def kpi_row(docs: pd.DataFrame) -> None:
     unidentified = int(docs["client_id"].isna().sum())
     neutral: dict[str, Any] = {"delta_color": "off", "delta_arrow": "off", "border": True}
     with st.container(horizontal=True, gap="small"):
-        st.metric("Files", f"{files:,}", f"{files - word:,} PDF · {word:,} Word", icon=":material/description:",
-                  help="Contract files the pipeline has read", **neutral)
+        st.metric("Files", f"{files:,}",
+                  " · ".join(f"{count:,} {kind}" for kind, count in split.items() if count or kind in ("PDF", "Word")),
+                  icon=":material/description:", help="Contract files the pipeline has read", **neutral)
         st.metric("Pages", f"{int(pages.sum()):,}", f"{pages.mean():.1f} per file" if pages.notna().any() else None,
                   icon=":material/auto_stories:", **neutral)
         st.metric("Scanned (OCR)", f"{scanned:,}", f"{scanned / files:.0%} of files" if files else None,
@@ -863,7 +869,7 @@ def upload_dialog(all_docs: pd.DataFrame) -> None:
     st.caption(f"Files go to `{target.uri(side, '')}` and are queued until the pipeline processes them.")
     nonce = st.session_state.get(UPLOAD_NONCE, 0)
     files = st.file_uploader("Contract files", type=UPLOAD_TYPES, accept_multiple_files=True,
-                             key=f"repo_upload_{nonce}", help="PDF or Word files")
+                             key=f"repo_upload_{nonce}", help="PDF, Word, Outlook email (.msg) or image files")
     result = st.session_state.get(UPLOAD_RESULT)
     if result:
         upload_summary(result)

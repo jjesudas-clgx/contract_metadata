@@ -4,10 +4,10 @@ One command takes the contracts in the contracts bucket (`CONTRACTS_BUCKET`) thr
 and into BigQuery:
 
 ```
-gs://<bucket>/<side>_data/*.pdf|docx|doc --extract--> output/results --link--> BigQuery tables --export--> output/reports
-                                          (classify +                  (document table, clients,
-                                           Job Aid metadata +           relationships, contract hierarchy)
-                                           relationship fields)
+gs://<bucket>/<side>_data/<files> --extract--> output/results --link--> BigQuery tables --export--> output/reports
+                                   (classify +                  (document table, clients,
+                                    Job Aid metadata +           relationships, contract hierarchy)
+                                    relationship fields)
 ```
 
 A run extracts **every Job Aid field** (42 sell-side, 19 buy-side) into `sell_side_contract_metadata` and
@@ -42,7 +42,8 @@ client. See [Clients](#clients).
 | --- | --- |
 | `cli.py` | Command line, logging, runs the steps. |
 | `pipeline.py` | The extract and link steps for one side. |
-| `parse.py` | File bytes to page texts and identifiers; finds each document's introduction and slices the leading pages for first-page runs. |
+| `parse.py` | File bytes to page texts and identifiers (PDF, Word, Outlook emails with their attachments, and images as a scanned page per frame); finds each document's introduction and slices the leading pages for first-page runs. |
+| `outlook.py` | Reads Outlook `.msg` files (with `olefile`): sender, recipients, date, subject, the body (plain text, HTML or compressed RTF) and the attachments, including attached emails. |
 | `prompts.py` | Renders `prompts/*.txt`; `PROMPT_VERSION`. |
 | `metadata.py` | The Job Aid metadata call: its prompt and answer template, and the mapping of its answer to the columns. |
 | `llm.py` | LiteLLM client, transcription of scanned documents too large to attach, and the ledger of cost and tokens (`SpendLedger`). |
@@ -92,7 +93,7 @@ then the tables, run both files again and rerun the pipeline (rows written by re
 | --- | --- | --- |
 | `--side seller\|vendor\|both` | `both` | Sides to extract and link (export always covers both). |
 | `--steps` | `extract,link,export` | Comma-separated subset of the steps. |
-| `--pages first\|all` | `first` | Pages the classification and relationship-field calls read: page 1 of each PDF (or up to its introduction when that starts on a later page), or every page. The metadata call always reads every page. |
+| `--pages first\|all` | `first` | Pages the classification and relationship-field calls read: page 1 of each file (or up to its introduction when that starts on a later page), or every page. The metadata call always reads every page. |
 | `--fields` | `all` | `all`: every Job Aid field (the metadata call plus the relationship-field call). Or a field set from the config's `field_sets` (e.g. `relationship`): only its fields, from the relationship-field call, no metadata call. |
 | `--source bucket\|local` | `bucket` when `CONTRACTS_BUCKET` is set, else `local` | Extract: read the files from the contracts bucket (`<CONTRACTS_BUCKET>/<side>_data/`), or from the local input folders (`SELLER_INPUT_DIR`, `VENDOR_INPUT_DIR`). |
 | `--only TEXT` | | Only files whose path (relative to the side's folder) contains TEXT. |
@@ -142,7 +143,8 @@ Notes:
 
 - **Uploads.** The repository lists files in `CONTRACTS_BUCKET` that are not in BigQuery yet as *waiting for the
   pipeline*. Process them from the manual upload page, or with `run_pipeline.py`.
-- **Manual upload.** Add sell-side and vendor contracts (PDF, DOCX, DOC) by selecting files, selecting a folder or
+- **Manual upload.** Add sell-side and vendor contracts (PDF, Word, Outlook `.msg` emails, and TIFF, PNG, JPEG, GIF,
+  BMP or WebP images) by selecting files, selecting a folder or
   typing the path of a folder on the machine running the UI; folders are read with their subfolders. The page checks
   each file before **Upload**: a file whose name or content (MD5) is already in the bucket, or that repeats another
   selected file, is not uploaded, and no file in the bucket is ever replaced. **Start processing** runs the pipeline on
@@ -158,7 +160,8 @@ Notes:
 - **Reading files.** Every page reads the original files from Cloud Storage only, never from local folders: page
   images, the highlighted evidence, the reader, downloads and the assistant's page search use the document's `gs://`
   URI or, for a document stored with another URI (such as `file:///` from a `--source local` run),
-  `<CONTRACTS_BUCKET>/<side>_data/<file name>`.
+  `<CONTRACTS_BUCKET>/<side>_data/<file name>`. Emails and images are shown page by page as the PDF the pipeline
+  read (an email's own pages, then its attachments); downloads are the original file.
 - **Review decisions.** Corrections are written to the document and relationship tables as `MANUAL` values (which
   later runs keep), the affected contract family is relinked, and each decision is appended to `review_decisions`.
   The UI creates that table on the first decision if it does not exist. Saving is refused while a pipeline run is
@@ -187,6 +190,18 @@ Notes:
    certificate, a cover letter or an order summary, the pipeline looks for the introduction on the next pages (up to
    page 20) and reads page 1 up to that page, so the client and the cited parent agreement come from the introduction.
    A document without a recognisable introduction (a letter, a scan) is read from page 1 only.
+
+   **File types.** The format is detected from the file's content (`file_type`), so a misnamed file is still read. A
+   PDF is read as it is, a `.docx` as its text (one page); a legacy `.doc` is converted to PDF with LibreOffice
+   (`soffice` on `PATH`). An image (`.tif`, `.tiff`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`) becomes a PDF
+   with a scanned page per frame (every page of a multi-page TIFF such as a fax; the first frame of the other formats),
+   which the model reads as images. An Outlook email (`.msg`) is one document with its attachments: the email itself
+   (From, Sent, To, Cc, Subject, its attachments with the pages they are on, then the body) as text pages, followed by
+   the pages of each attachment: PDF, Word, image, text, HTML and RTF files, and attached emails (up to three levels
+   deep). Logos and other small images (a shorter side under 300 px, or under 600 px for a picture in the body) are
+   left out; other files (spreadsheets, presentations, archives, S/MIME `smime.p7m`) are listed in the email with the
+   reason they were not read. An email's introduction is looked for in its attachments, so a first-page run reads the
+   email and its attachments up to the introduction (at least the first attachment page). `.eml` files are not read.
 
    The metadata answer wins for every field it answers, including a deliberate null (for example an amendment's
    `agreement_id` when only the parent's number appears); the relationship-field call fills a field only when the

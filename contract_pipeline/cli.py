@@ -52,7 +52,7 @@ def _parse_args(argv) -> argparse.Namespace:
     ap.add_argument("--side", choices=[*SIDES, "both"], default="both")
     ap.add_argument("--steps", default=",".join(STEPS), help="comma-separated subset of: %(default)s")
     ap.add_argument("--pages", choices=["first", "all"], default="first",
-                    help="pages the classification and linking extraction read: page 1 of each PDF, or up to its "
+                    help="pages the classification and linking extraction read: page 1 of each file, or up to its "
                          "introduction when that starts on a later page (default), or every page; the Job Aid metadata "
                          "call always reads every page")
     ap.add_argument("--fields", default=ALL_FIELDS,

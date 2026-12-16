@@ -64,8 +64,9 @@ def kpi_row(docs: pd.DataFrame, tz: str) -> None:
             icon=":material/pending_actions:",
             help="Documents flagged for a person to check: a missing or low-confidence field, an unidentified "
                  f"client or a wrong document type. Not counted: {k.parent_only:,} document"
-                 f"{'s' if k.parent_only != 1 else ''} whose only issue is a parent agreement that is missing or "
-                 "uncertain (still listed in Human review). The chart shows new flags by upload time.",
+                 f"{'s' if k.parent_only != 1 else ''} whose only issue is an ambiguous or rejected parent agreement "
+                 "(still listed in Human review). A parent that is not uploaded is never flagged. The chart shows "
+                 "new flags by upload time.",
             border=True,
             height=KPI_HEIGHT,
         )

@@ -2,7 +2,7 @@
 
 link_group() is a pure function of the rows in a counterparty group and their stored links. The linker recomputes
 the whole group whenever any document in it changes, so arrival order does not matter: a parent uploaded after
-its amendments is linked on the next run and the "parent not found" review flag clears itself.
+its amendments is linked on the next run. A missing parent is not a review reason.
 It updates the document rows in place (client, inherited values, defaults, review flags) and returns the group's
 document_relationships rows (the edges) and document_hierarchy rows (each document's parent, root, depth, ancestors).
 
@@ -41,9 +41,6 @@ _COMPATIBLE = (MASTER_TYPES, ORDER_TYPES | {"MSA_SOW", "AFS_SOW"}, ADDENDUM_TYPE
                {"EVALUATION", "MNDA_EVAL"}, {"AMENDMENT", "CHANGE_REQUEST"})
 # never the agreement an addendum, exhibit or appendix signed in the same envelope belongs to
 _NOT_ADDENDUM_PARENT = ADDENDUM_TYPES | {"AMENDMENT", "CHANGE_REQUEST", "TERMINATION_LETTER", "NON_CONTRACT"}
-# types flagged for review when they link to no parent: they change or end an agreement, which should be uploaded
-_NEEDS_PARENT = {"AMENDMENT": "amendment", "CHANGE_REQUEST": "change request",
-                 "TERMINATION_LETTER": "termination letter"}
 _EXEC_RANK = {"FULLY_EXECUTED": 3, "PARTIALLY_SIGNED": 2, "UNSIGNED": 1}
 _LINK_IDS = ("agreement_numbers", "docusign_envelope_ids", "other_ids")  # template ids are shared across customers
 _DERIVED_REASONS = ("link:", "missing:", "client:")
@@ -616,18 +613,10 @@ def link_group(cfg: SideConfig, rows: dict[str, dict], stored_links=(), registry
         reasons = [x for x in r.get("review_reasons") or [] if not x.startswith(_DERIVED_REASONS)]
         if _ok(r):
             rid, pid = r["document_id"], parent_of.get(r["document_id"])
-            unmatched = [ref for ref, m in zip(cites[rid], matches[rid])
-                         if m[0] == "UNMATCHED" and ref["relationship"] in PARENT_RELATIONSHIPS]
-            if pid and pid not in rows:
-                reasons.append("link: parent document not found in table")
-            elif rid in manual:
-                pass  # a reviewer decided this link; do not second-guess it
-            elif not pid and rid in rejected:
+            # a missing parent (cited but not uploaded, never cited, or a reviewer's parent no longer in the table) is
+            # not a review reason: a cited one stays UNMATCHED and is linked once the agreement is uploaded
+            if rid in rejected:
                 reasons.append(rejected[rid])
-            elif not pid and unmatched:
-                reasons.append(f"link: cites a parent agreement that was not found ({_describe(unmatched[0])})")
-            elif not pid and r.get("document_type") in _NEEDS_PARENT:
-                reasons.append(f"link: {_NEEDS_PARENT[r['document_type']]} without a parent agreement")
             if rid in accepted and accepted[rid]["ambiguous"]:
                 reasons.append("link: ambiguous parent match - more than one agreement fits the citation")
             na = cfg.not_applicable_for(r.get("document_type"))

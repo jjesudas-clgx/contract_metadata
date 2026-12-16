@@ -181,6 +181,9 @@ def parent_chip(rv: review.Review, draft: review.Draft, state: review.ParentStat
                            found + (f" with {confidence:.0%} confidence" if scored else ""))
     if review.reason_details(rv.row, "link"):
         return review.Chip("Unresolved", "orange", ":material/link_off:", "The cited parent agreement was not linked")
+    if state.cited:
+        return review.Chip("Not uploaded", "gray", ":material/link_off:",
+                           f"Cites {state.cited[0]}, which is not uploaded. It is linked automatically once uploaded.")
     return review.Chip("None", "gray", None, "A standalone agreement: it cites no parent")
 
 
@@ -286,7 +289,8 @@ def kpi_row(docs: pd.DataFrame, decisions: pd.DataFrame) -> None:
 # ------------------------------------------------------------------ document viewer
 @st.fragment
 def viewer(rv: review.Review, focus: review.FieldView | None) -> None:
-    """The source file: a PDF page by page with the evidence highlighted, or a Word file as text."""
+    """The source file page by page with the evidence highlighted (a PDF, or the pages the pipeline made of an email
+    and its attachments or of an image), or a Word file as text."""
     ref = documents.FileRef.of(rv.doc)
     with st.container(border=True):
         try:

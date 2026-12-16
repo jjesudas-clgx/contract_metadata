@@ -161,8 +161,9 @@ REVIEW_CATEGORIES = {
     ),
     "link": ReviewCategory(
         "Unresolved relationship", "violet", ":material/link_off:",
-        "The document cites a parent agreement that is not uploaded, or more than one agreement fits. Upload the "
-        "missing agreement (it is linked automatically) or pick the right parent.",
+        "More than one uploaded agreement fits the cited parent, or the matching one was set aside because it would "
+        "create a loop or belongs to another client. Pick the right parent. A parent that is not uploaded is not "
+        "flagged: it is linked automatically once uploaded.",
     ),
     "missing": ReviewCategory(
         "Missing metadata", "yellow", ":material/rule:",
@@ -190,12 +191,8 @@ _REASONS: list[tuple[re.Pattern[str], str, str]] = [
      "No client named on page 1, in the introduction or by its contract family"),
     (re.compile(r"the document names '(?P<n>.+?)'.*belongs to (?P<c>\S+?);.*"),
      "Client differs from its contract family", "Names {n}, but its contract family belongs to {c}"),
-    (re.compile(r"cites a parent agreement that was not found \((?P<t>.+)\)"),
-     "Cited parent agreement not uploaded", "Cited parent not uploaded: {t}"),
     (re.compile(r"ambiguous parent match.*"), "Ambiguous parent agreement",
      "More than one uploaded agreement fits the cited parent"),
-    (re.compile(r"(?P<d>amendment|change request|termination letter) without a parent agreement.*"),
-     "{d} without a parent", "{d} that cites no parent agreement"),
     (re.compile(r"document type (?P<k>\w+).*"), "Unrecognised document type",
      "Classified as {k}; confirm the document type"),
     (re.compile(r"failed.*"), "Processing failed", "Processing failed"),
@@ -613,8 +610,8 @@ PARENT_ONLY = [REVIEW_CATEGORIES["link"].label]
 
 
 def awaiting_review(docs: pd.DataFrame) -> pd.Series:
-    """Documents in the review queue for more than their parent link. A missing or uncertain parent (the link:
-    reasons) alone does not count: it resolves once the parent agreement is uploaded or picked in Human review."""
+    """Documents in the review queue for more than their parent link. An ambiguous or rejected parent (the link:
+    reasons) alone does not count: it resolves once the right parent is picked in Human review."""
     return docs["needs_review"] & docs["review_categories"].map(lambda c: list(c) != PARENT_ONLY)
 
 

@@ -30,9 +30,13 @@ _HIGHLIGHT_FILL = (255, 196, 0, 80)
 _HIGHLIGHT_LINE = (230, 160, 0, 200)
 _QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
                          "\u00a0": " ", "\u00ad": None})
-CONTENT_TYPES = {"pdf": "application/pdf",
+CONTENT_TYPES = {"pdf": "application/pdf",  # by file extension (FileRef.kind) and by parse.file_kind
                  "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                 "doc": "application/msword"}
+                 "doc": "application/msword",
+                 "msg": "application/vnd.ms-outlook",
+                 "tif": "image/tiff", "tiff": "image/tiff", "png": "image/png", "jpg": "image/jpeg",
+                 "jpeg": "image/jpeg", "gif": "image/gif", "bmp": "image/bmp", "webp": "image/webp"}
+PAGED_KINDS = ("msg", *parse.IMAGE_KINDS)  # shown page by page as the PDF the pipeline read (parse.parse_bytes)
 
 
 @dataclass(frozen=True)
@@ -98,8 +102,21 @@ def file_bytes(ref: FileRef) -> bytes | None:
 
 
 def _pdf(ref: FileRef) -> bytes | None:
+    """The file's pages as a PDF: a PDF itself, or the PDF the pipeline made of an email and its attachments or of an
+    image; None for a Word file, which has no fixed pages."""
     payload = file_bytes(ref)
-    return payload if payload and parse.file_kind(payload, ref.name) == "pdf" else None
+    if not payload:
+        return None
+    kind = parse.file_kind(payload, ref.name)
+    if kind == "pdf":
+        return payload
+    return _made_pdf(ref) if kind in PAGED_KINDS else None
+
+
+@st.cache_data(ttl="1h", max_entries=16, show_spinner=False)
+def _made_pdf(ref: FileRef) -> bytes | None:
+    payload = file_bytes(ref)
+    return parse.parse_bytes(payload, ref.name).pdf_bytes if payload else None
 
 
 @st.cache_data(ttl="1h", max_entries=64, show_spinner=False)

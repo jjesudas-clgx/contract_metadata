@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from statistics import mean
 
 from . import PIPELINE_VERSION
@@ -23,7 +22,7 @@ from .llm import LLMClient
 from .metadata import map_answer
 from .normalize import (coerce, counterparty_aliases, counterparty_key, is_empty, is_own_entity, legal_name_key,
                         normalize_currency, normalize_payment_terms, to_date, to_int, to_str, verify_quote)
-from .parse import ParsedDocument, leading_pages, parse_bytes
+from .parse import ParsedDocument, file_kind, leading_pages, parse_bytes
 from .prompts import prompt_version
 from .schema import EXECUTION_STATUSES, table_columns
 
@@ -96,7 +95,7 @@ def _base_row(cfg, data, file_name, source_uri, uploaded_at, llm, first_page_onl
     document_relationships rows)."""
     row = empty_row(cfg)
     row.update(document_id=document_uuid(cfg.side, file_name), file_name=file_name, gcs_uri=source_uri,
-               file_type=Path(file_name).suffix.lower().lstrip(".") or None, file_size_bytes=len(data),
+               file_type=file_kind(data, file_name) or None, file_size_bytes=len(data),
                uploaded_at=uploaded_at, pipeline_version=PIPELINE_VERSION,
                prompt_version=prompt_version(cfg.field_set, first_page_only), model_name=getattr(llm, "model_name", None),
                extracted_at=now, row_updated_at=now, cited_references=[])
@@ -158,7 +157,8 @@ def _client(cfg: SideConfig, item: dict | None, doc: ParsedDocument, doc_id: str
             ) -> tuple[dict, dict, float | None, list[str]]:
     """The client as the document names it (the linker turns it into client_id): (client_name and client_name_source,
     provenance entry, confidence, review reasons). A name that is not a company name, is one of our own entities or
-    was found after the page where the introduction starts (page 1 when no introduction was found) is ignored."""
+    was found after the pages a first-page run reads (page 1, or up to the introduction: ParsedDocument.lead_count) is
+    ignored."""
     item = item or {}
     name = to_str(item.get("name"))
     page, quote, conf = to_int(item.get("page")), to_str(item.get("quote")), _conf(item.get("confidence"))
@@ -169,9 +169,10 @@ def _client(cfg: SideConfig, item: dict | None, doc: ParsedDocument, doc_id: str
             why = "not a name"
         elif is_own_entity(key, cfg.own_entities):
             why = "a CoreLogic/Cotality entity"
-        elif page is not None and page > (doc.intro_page or 1):
-            why = f"found on page {page}, after the introduction (page {doc.intro_page})" if doc.intro_page else \
-                f"found on page {page}, not page 1"
+        elif page is not None and page > doc.lead_count:
+            why = (f"found on page {page}, after the introduction (page {doc.intro_page})"
+                   if doc.intro_page == doc.lead_count else f"found on page {page}, after page {doc.lead_count}"
+                   if doc.lead_count > 1 else f"found on page {page}, not page 1")
     if not name or why:
         reasons = [f"field: client_name {name!r} ignored: {why}"] if why else []
         return {"client_name": None, "client_name_source": None}, provenance("client_name", "NOT_FOUND"), None, reasons

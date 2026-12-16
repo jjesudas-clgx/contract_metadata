@@ -27,7 +27,7 @@ from .store import BigQueryTableStore, LocalResultStore
 
 log = logging.getLogger(__name__)
 
-SUFFIXES = {".pdf", ".docx", ".doc"}
+SUFFIXES = {".pdf", ".docx", ".doc", ".msg", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 
 
 @dataclass(frozen=True)

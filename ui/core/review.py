@@ -528,6 +528,7 @@ class ParentState:
     current: str | None  # the parent the document has now, however it was found
     current_relationship: str | None
     method: str | None  # how the current parent was found, in words
+    cited: tuple[str, ...] = ()  # parent agreements the document cites that are not uploaded
 
 
 def parent_state(rels: pd.DataFrame, doc: pd.Series) -> ParentState:
@@ -544,7 +545,8 @@ def parent_state(rels: pd.DataFrame, doc: pd.Series) -> ParentState:
         relationship = link["relationship"] if link["relationship"] in PARENT_RELATIONSHIPS else None
     relationship = relationship or (current_rel if current_rel in PARENT_RELATIONSHIPS else None) \
         or _TYPE_RELATIONSHIP.get(doc["document_type"], "ISSUED_UNDER")
-    return ParentState(choice, relationship, current, current_rel, method)
+    cited = mine[mine["status"].eq(data.LINK_UNRESOLVED) & mine["relationship"].isin(PARENT_RELATIONSHIPS)]
+    return ParentState(choice, relationship, current, current_rel, method, tuple(dict.fromkeys(cited["citation"])))
 
 
 def parent_candidates(docs: pd.DataFrame, doc: pd.Series) -> pd.DataFrame:

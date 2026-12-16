@@ -16,9 +16,9 @@ from core.components import card_header, md
 from contract_pipeline.extractor import document_uuid  # noqa: E402 - core.data puts the project root on sys.path
 from contract_pipeline.ingest import IngestResult  # noqa: E402
 from contract_pipeline.llm import SpendLedger, Usage  # noqa: E402
-from contract_pipeline.pipeline import input_files  # noqa: E402
+from contract_pipeline.pipeline import SUFFIXES, input_files  # noqa: E402
 
-UPLOAD_TYPES = ["pdf", "docx", "doc"]
+UPLOAD_TYPES = sorted(suffix.lstrip(".") for suffix in SUFFIXES)
 SOURCES = {"files": "Select files", "folder": "Select a folder", "path": "Folder path"}
 NONCE = "upload_nonce"
 RESULT = "upload_result"
@@ -95,8 +95,8 @@ def uploaded_picks(side: str, source: str) -> list[Pick]:
         type=UPLOAD_TYPES,
         accept_multiple_files="directory" if directory else True,
         key=f"upload_{source}_{side}_{st.session_state.get(NONCE, 0)}",
-        help="Choose a folder: its PDF and Word files are uploaded with their subfolders." if directory
-        else "PDF or Word files",
+        help="Choose a folder: its PDF, Word, Outlook email (.msg) and image files are uploaded with their "
+             "subfolders." if directory else "PDF, Word, Outlook email (.msg) or image files",
     )
     picks = []
     for file in files or []:
@@ -114,8 +114,8 @@ def folder_picks(side: str) -> list[Pick]:
         "Folder path",
         key=f"upload_path_{side}",
         placeholder=rf"C:\contracts\{side}",
-        help="A folder on the computer that runs this app. Its PDF and Word files are uploaded with their "
-             "subfolders, named by their path inside the folder.",
+        help="A folder on the computer that runs this app. Its PDF, Word, Outlook email (.msg) and image files are "
+             "uploaded with their subfolders, named by their path inside the folder.",
     )
     text = (raw or "").strip().strip('"')
     if not text:
@@ -131,7 +131,8 @@ def folder_picks(side: str) -> list[Pick]:
         picks.append(Pick(documents.safe_path(path.relative_to(root).as_posix()), stat.st_size,
                           file_md5(str(path), stat.st_mtime_ns, stat.st_size), path.read_bytes))
     if not picks:
-        st.warning("The folder and its subfolders have no PDF or Word files.", icon=":material/draft:")
+        st.warning("The folder and its subfolders have no PDF, Word, Outlook email (.msg) or image files.",
+                   icon=":material/draft:")
     return picks
 
 
