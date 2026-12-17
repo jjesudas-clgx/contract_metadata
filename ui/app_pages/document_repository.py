@@ -406,11 +406,19 @@ def document_preview(doc: pd.Series, rels: pd.DataFrame, chains: pd.DataFrame, t
             st.badge("Superseded", icon=":material/history:", color="gray")
         if doc["ocr_used"]:
             st.badge("Scanned", icon=":material/document_scanner:", color="gray")
+    version = None
+    if doc["document_id"] in chains.index:
+        number, count = chains.loc[doc["document_id"], ["version", "versions"]]
+        if count > 1:
+            version = f"{number} of {count}" + (", latest" if doc["is_latest_version"] else ", superseded")
     with st.container(horizontal=True, gap="xsmall", wrap=False):
         read = st.button("Read", icon=":material/menu_book:", type="primary", disabled=not has_file,
                          help="Read the file page by page", width="stretch")
         reviewing = st.button("Review", help="Check its metadata in Human review", width="stretch")
         family = st.button("Family", width="stretch", help="Explore its contract family in Contract relationships")
+    compare = version is not None and st.button(
+        "Compare versions", icon=":material/difference:", width="stretch",
+        help="See what changed between this document's versions in Version changes")
     if doc["status"] != data.STATUS_FAILED:
         fields = len({spec.no for spec in review.side_config(str(doc["side"])).fields})
         st.caption(f":material/arrow_downward: All {fields} Job Aid fields are listed below the table")
@@ -422,11 +430,6 @@ def document_preview(doc: pd.Series, rels: pd.DataFrame, chains: pd.DataFrame, t
     counterparty = doc["counterparty"] if isinstance(doc["counterparty"], str) else None
     if counterparty and counterparty.casefold() == str(doc["client_label"]).casefold():
         counterparty = None
-    version = None
-    if doc["document_id"] in chains.index:
-        number, count = chains.loc[doc["document_id"], ["version", "versions"]]
-        if count > 1:
-            version = f"{number} of {count}" + (", latest" if doc["is_latest_version"] else ", superseded")
     with st.container(height=PREVIEW_HEIGHT, border=False):
         first_page(ref, pages)
         facts({
@@ -461,6 +464,8 @@ def document_preview(doc: pd.Series, rels: pd.DataFrame, chains: pd.DataFrame, t
         components.open_review(doc)
     if family:
         components.open_family(doc)
+    if compare:
+        components.open_versions(doc)
 
 
 def queued_preview(file: pd.Series, tz: str) -> None:

@@ -223,16 +223,17 @@ class PageImage:
 
 
 def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float = PAGE_SCALE,
-                marks: tuple[str, ...] = ()) -> PageImage | None:
+                marks: tuple[str, ...] = (), labels: tuple[str, ...] = ()) -> PageImage | None:
     """Page ``page`` (1-based) as a PNG, with ``quote`` highlighted when it is found on the page. Each of ``marks``
-    (the quotes of the other values read from the page) is highlighted more lightly and numbered in the margin from
-    1; the quote's number is drawn in the highlight color when it is one of them."""
-    return _render_page(ref, page, quote, scale, marks, _PALETTE)
+    (the quotes of the other values read from the page) is highlighted more lightly and tagged in the margin with its
+    label in ``labels``, or numbered from 1 without labels; the quote's tag is drawn in the highlight color when it
+    is one of them."""
+    return _render_page(ref, page, quote, scale, marks, _PALETTE, labels)
 
 
 @st.cache_data(ttl="1h", max_entries=96, show_spinner=False)
 def _render_page(ref: FileRef, page: int, quote: str | None, scale: float, marks: tuple[str, ...],
-                 palette: tuple[tuple[int, int, int, int], ...]) -> PageImage | None:
+                 palette: tuple[tuple[int, int, int, int], ...], labels: tuple[str, ...] = ()) -> PageImage | None:
     highlight_fill, highlight_line, mark_fill, tag_focus, tag_other = palette
     payload = _pdf(ref)
     if not payload:
@@ -284,7 +285,7 @@ def _render_page(ref: FileRef, page: int, quote: str | None, scale: float, marks
         edge = min(lefts) - 6 if lefts else 0.0  # the tags sit in the margin, just left of the highlighted text
         taken: list[list[float]] = []
         for number, (mark, passages) in enumerate(zip(marks, mark_passages), start=1):
-            label = str(number)
+            label = labels[number - 1] if number <= len(labels) else str(number)
             _, _, w, h = draw.textbbox((0, 0), label, font=font)
             width, height = w + 8, h + 6
             fill = tag_focus if mark == quote and rects else tag_other

@@ -46,7 +46,7 @@ with st.sidebar, st.container(key="app_sidebar"):
 
 # The sidebar's content fills the window's height, so the mode switch sits in its bottom-left corner. The offset is
 # what's above the content (the logo, plus the page menu on the dashboard) and the sidebar's bottom padding.
-_offset = "6.75rem" if upload_mode else "19.5rem"
+_offset = "6.75rem" if upload_mode else "21.5rem"
 st.html(
     f"<style>.st-key-app_sidebar {{ min-height: calc(100dvh - {_offset}); }}"
     ".st-key-manual_upload { margin-top: auto; }</style>"
@@ -61,6 +61,8 @@ dashboard_pages = [
             url_path="documents", visibility=dashboard),
     st.Page("app_pages/knowledge_graph.py", title="Contract relationships", icon=":material/hub:",
             url_path="knowledge-graph", visibility=dashboard),
+    st.Page("app_pages/version_changes.py", title="Version changes", icon=":material/difference:",
+            url_path="versions", visibility=dashboard),
     st.Page("app_pages/human_review.py", title="Human review", icon=":material/fact_check:", url_path="review",
             visibility=dashboard),
     st.Page("app_pages/ai_assistant.py", title="AI contract assistant", icon=":material/smart_toy:",

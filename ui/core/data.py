@@ -936,22 +936,23 @@ INVERSE_RELATIONSHIP_LABELS = {
 }
 
 
-def version_chains(docs: pd.DataFrame) -> pd.DataFrame:
-    """Each document's place in its chain of versions, from ``superseded_by_document_id``: ``version`` (1 is the
-    earliest) and ``versions`` (how many versions the chain has)."""
+_EXECUTION_RANK = {"FULLY_EXECUTED": 3, "PARTIALLY_SIGNED": 2, "UNSIGNED": 1}  # as the linker ranks copies
+
+
+def _rank_text(value: Any) -> str:
+    if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+        return ""
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def version_groups(docs: pd.DataFrame) -> dict[str, list[str]]:
+    """The copies of each document that has more than one version (a draft and its signed copy, say), keyed by the
+    latest copy: their document ids from version 1 to the latest. Older copies point at the latest copy with
+    ``superseded_by_document_id``; they are numbered in the order the linker ranks copies to choose the latest:
+    unsigned, then partly signed, then fully executed, then by executed, effective and upload date."""
+    ids = set(docs["document_id"])
     newer = {doc: successor for doc, successor in zip(docs["document_id"], docs["superseded_by_document_id"])
-             if isinstance(successor, str) and successor != doc}
-    older: dict[str, list[str]] = {}
-    for doc, successor in newer.items():
-        older.setdefault(successor, []).append(doc)
-
-    numbers: dict[str, int] = {}
-
-    def number(doc: str, path: frozenset[str]) -> int:
-        if doc not in numbers:
-            earlier = [d for d in older.get(doc, []) if d not in path]
-            numbers[doc] = 1 + max((number(d, path | {doc}) for d in earlier), default=0)
-        return numbers[doc]
+             if isinstance(successor, str) and successor != doc and successor in ids}
 
     def latest(doc: str) -> str:
         seen = {doc}
@@ -960,11 +961,29 @@ def version_chains(docs: pd.DataFrame) -> pd.DataFrame:
             seen.add(doc)
         return doc
 
+    older: dict[str, list[str]] = {}
+    for doc in newer:
+        top = latest(doc)
+        if top != doc:
+            older.setdefault(top, []).append(doc)
+    rank = {doc: (_EXECUTION_RANK.get(status, 0), _rank_text(executed), _rank_text(effective), _rank_text(uploaded),
+                  doc)
+            for doc, status, executed, effective, uploaded in zip(
+                docs["document_id"], docs["execution_status"], docs["fully_executed_date"],
+                docs["agreement_effective_date"], docs["uploaded_at"])}
+    return {top: [*sorted(copies, key=rank.__getitem__), top] for top, copies in older.items()}
+
+
+def version_chains(docs: pd.DataFrame) -> pd.DataFrame:
+    """Each document's place among the versions of its document (see version_groups): ``version`` (1 is the
+    earliest, the latest copy is the last) and ``versions`` (how many there are; 1 for a document with one copy)."""
     ids = docs["document_id"].tolist()
-    return pd.DataFrame(
-        {"version": [number(d, frozenset()) for d in ids], "versions": [number(latest(d), frozenset()) for d in ids]},
-        index=pd.Index(ids, name="document_id"),
-    )
+    number, count = dict.fromkeys(ids, 1), dict.fromkeys(ids, 1)
+    for members in version_groups(docs).values():
+        for position, doc in enumerate(members, start=1):
+            number[doc], count[doc] = position, len(members)
+    return pd.DataFrame({"version": [number[d] for d in ids], "versions": [count[d] for d in ids]},
+                        index=pd.Index(ids, name="document_id"))
 
 
 def linked_counts(rels: pd.DataFrame) -> pd.Series:

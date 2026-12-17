@@ -19,6 +19,8 @@ GRAPH_PAGE = "app_pages/knowledge_graph.py"
 DOCUMENTS_PAGE = "app_pages/document_repository.py"
 REVIEW_PAGE = "app_pages/human_review.py"
 ASSISTANT_PAGE = "app_pages/ai_assistant.py"
+VERSIONS_PAGE = "app_pages/version_changes.py"
+VERSIONS_PARAM = "document"  # the Version changes page's query parameter: a version's doc_option
 _PAGE_SIDEBAR = "_page_sidebar"
 _DATA_SOURCE = "_data_source"
 _MARKDOWN = re.compile(r"([\\`*_{}\[\]<>#+\-.!|~$])")
@@ -146,6 +148,13 @@ def open_family(doc: pd.Series | dict[str, Any]) -> None:
     """Open a document's contract family on the Contract relationships page."""
     st.switch_page(GRAPH_PAGE, query_params=link_params(
         str(doc["side"]), focus=graph.FOCUS_DOCUMENT, document=str(doc["doc_option"])))
+
+
+def open_versions(doc: pd.Series | dict[str, Any]) -> None:
+    """Open the Version changes page on a document's versions: from this copy to the latest, or from the first
+    version to this one when it is the latest."""
+    params = link_params(str(doc["side"]), **{VERSIONS_PARAM: str(doc["doc_option"])})
+    st.switch_page(VERSIONS_PAGE, query_params=params)
 
 
 def open_queue(name: str) -> None:
