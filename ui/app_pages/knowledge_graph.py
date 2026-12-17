@@ -7,11 +7,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core import charts, components, data, graph
+from core import ai_changes, changes, charts, components, data, graph
 from core.components import bullet_list, card_header, date_text, facts, md
 
 PANEL_HEIGHT = 720
 TABLE_HEIGHT = 330
+CHANGES_SHOWN = 6
 FILTER_DEFAULTS: dict[str, Any] = {
     "graph_types": [],
     "graph_relationships": [],
@@ -108,6 +109,9 @@ def client_panel(client: str, docs: pd.DataFrame, clients: pd.DataFrame, focus: 
     if not (focus == graph.FOCUS_CLIENT and selection == client):
         st.button("Client view", icon=":material/domain:", on_click=focus_client, args=(client,),
                   help="Show every contract of this client")
+    if st.button("Contract changes", icon=":material/difference:", width="stretch",
+                 help="See what changes from one document to the next across this client's contracts"):
+        components.open_changes(client)
 
 
 def citation_panel(cited: pd.Series, docs: pd.DataFrame) -> None:
@@ -125,6 +129,54 @@ def citation_panel(cited: pd.Series, docs: pd.DataFrame) -> None:
     bullet_list(names)
     st.caption("Upload this agreement to the contracts bucket. The next pipeline run links the documents that cite "
                "it automatically.")
+
+
+def what_changed(rel: pd.Series, docs: pd.DataFrame) -> None:
+    """What the LLM finds changed from the earlier linked document to the later one, once it has compared them."""
+    conn = changes.for_relationship(rel, docs)
+    if conn is None:
+        return
+    by_id = docs.set_index("document_id", drop=False)
+    before, after = by_id.loc[conn.before_id], by_id.loc[conn.after_id]
+    st.markdown("**What changed**",
+                help=f"What the AI finds changed from {before['display_name']} to {after['display_name']}, reading "
+                     "both documents")
+    check = ai_changes.cached(before, after, conn.relationship)
+    if check is None:
+        if st.button("Check changes with AI", icon=":material/auto_awesome:", width="stretch",
+                     key=f"ai_changes_{conn.key}",
+                     help="The model reads both documents in full and lists what changed. The result is kept."):
+            try:
+                rows = changes.load_rows(docs, {conn.before_id, conn.after_id})
+            except Exception:  # noqa: BLE001 - the extracted fields are only a guide to the model
+                rows = {}
+            try:
+                with st.spinner("The model is comparing the documents…", show_time=True):
+                    ai_changes.check(before, after, conn.relationship, conn=conn, rows=rows)
+            except ai_changes.CheckError as error:
+                st.caption(md(data.truncate(str(error), 300)))
+                return
+            st.rerun()
+        st.caption("Not checked yet.")
+    elif not check.changes:
+        st.caption("The AI found no changes in substance.")
+    else:
+        if check.summary:
+            st.caption(md(check.summary))
+        lines = []
+        for change in check.changes[:CHANGES_SHOWN]:
+            earlier = md(change.earlier) if change.earlier else "*not stated*"
+            later = md(change.later) if change.later else "*not stated*"
+            lines.append(f"- **{md(change.topic)}** ({change.kind.lower()}): {earlier} → {later}")
+        more = len(check.changes) - CHANGES_SHOWN
+        if more > 0:
+            lines.append(f"- *and {more} more*")
+        st.markdown("\n".join(lines))
+    client = by_id["client_label"].get(conn.after_id)
+    if isinstance(client, str) and st.button(
+            "All changes for this client", icon=":material/difference:", width="stretch",
+            key=f"changes_{conn.key}", help=f"See every connected document of {client} on Contract changes"):
+        components.open_changes(client)
 
 
 def relationship_panel(rel: pd.Series, docs: pd.DataFrame) -> None:
@@ -149,6 +201,7 @@ def relationship_panel(rel: pd.Series, docs: pd.DataFrame) -> None:
     reason = rel["link_reason"]
     if isinstance(reason, str) and reason.strip():
         st.caption(md(reason.strip()))
+    what_changed(rel, docs)
     source = docs[docs["document_id"] == rel["from_document_id"]]
     if not source.empty:
         parent = bool(rel["is_parent_link"])

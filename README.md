@@ -123,13 +123,14 @@ gcloud auth application-default login
 | --- | --- |
 | Operations dashboard | Headline figures with trends, document intake over time, pipeline coverage, the client portfolio and mix, the document mix and the exception queue. Each exception category opens its documents, with a CSV download and a button that starts reviewing them. |
 | Document repository | Every contract file, with search and filters (type, status, client, a date range, execution, family role, latest versions, scanned). Preview a document's metadata, versions and links, and see every Job Aid field extracted from it (42 sell-side, 18 vendor) with its value, where it was found, the confidence and the evidence, downloadable as CSV; read the file page by page; upload new files (see below). |
-| Contract relationships | The contract families of a client, a document or the whole portfolio as an interactive graph, including agreements that are cited but not uploaded. Click a document or a link to see its metadata and evidence, then open it for review. |
+| Contract relationships | The contract families of a client, a document or the whole portfolio as an interactive graph, including agreements that are cited but not uploaded. Click a document or a link to see its metadata and evidence, then open it for review; a link between two uploaded documents also shows what changed between them. |
+| Contract changes | What changed between a client's documents, as judged by the LLM only: no rule-based comparison. The model (`assistant_model`, prompt `prompts/document_changes.txt`) reads both documents in full, with scanned pages transcribed, plus their extracted fields as a guide. It lists each change in substance (changed, added or removed) with the earlier and later value, its significance, an explanation and the page and quote where it appears. Checks run only when you press **Check changes with AI**, are kept in `output/change_checks/`, and are checked again automatically once either document is re-extracted, or on **Check again**. Cost goes to `output/assistant_spend.json`. **Versions of a document** (the default view): for one client, the documents that have more than one version, meaning documents joined by `VERSION_OF` (an earlier draft or partially signed copy and the latest copy) and, optionally, `AMENDS_AND_RESTATES` (on by default), `RENEWS` or `AMENDS`. Pick a document to see its versions side by side, version 1 first, each with its file, type, dates, execution status, how it links to the earlier version and what the AI found changed from version 1. Three views follow: **What changed (AI)**, version 1 compared with each later version, as a CSV download; **Fields side by side**, the extracted fields of every version, with the fields the AI found changed highlighted; and **Pages**, the same page of each file side by side. **All related documents**: every pair of uploaded documents the pipeline linked, as Document · relationship · Related document with the stored relationship (`ISSUED_UNDER`, `RELATED_TO`, `ADDENDUM_TO`, `AMENDS`, `AMENDS_AND_RESTATES`, `TERMINATES`, `RENEWS`, `VERSION_OF`; for example SOW 1 `VERSION_OF` SOW 2), and what the AI finds changed from the earlier document of the pair to the later one. A document status table shows, for every document, whether a later document amended, amended and restated, renewed, terminated or superseded it (Amended, Amended and restated, Renewed, Terminated, Superseded or Current), by which documents and when it was last updated. On Contract relationships, a selected link's **What changed** shows the same AI check. |
 | Human review | Work through a review queue: check each value against the highlighted evidence on its page, correct fields, the client, the document type and the parent link, then approve, reject or request re-extraction. |
 | AI contract assistant | Chat about the contracts. The assistant answers from read-only SQL over BigQuery, full-text search of the contract pages and the contract families, and cites the documents and pages it used. |
 
 The sidebar filters every page by contract side, and pages link to each other (for example from a graph node to its
 review). Data is cached for 15 minutes; **Refresh data** reloads it. Times are shown in the browser's time zone. The
-**Manual upload** switch in the sidebar's bottom-left corner swaps the five pages for the manual upload page (see
+**Manual upload** switch in the sidebar's bottom-left corner swaps the six pages for the manual upload page (see
 below) and back; the dashboard page you were on and its contract side are kept.
 
 UI settings, in `.env` (see `.env.example`):
@@ -322,7 +323,8 @@ before and after each run.
 | `output/logs/run_<timestamp>.log` | Full log of each run. |
 | `output/transcripts/<sha256>.json` | Model transcriptions of scanned documents too large to attach (reused by later runs). |
 | `output/litellm_spend.json`, `litellm_spend_calls.jsonl`, `key_spend_snapshots.jsonl` | LiteLLM cost and tokens. |
-| `output/assistant_spend.json`, `assistant_spend_calls.jsonl` | The UI's AI assistant cost and tokens. |
+| `output/assistant_spend.json`, `assistant_spend_calls.jsonl` | The UI's AI assistant and AI change checks cost and tokens. |
+| `output/change_checks/<sha256>.json` | AI change checks between two documents (Contract changes), reused until either document is re-extracted. |
 | `output/logs/review_rerun_<timestamp>_<id>.log` | Re-extractions started from the Human review page. |
 | `output/logs/ui_ingest_<timestamp>.log` | Processing runs started from the UI's manual upload page. |
 
@@ -342,4 +344,5 @@ Every table, view and column, with its purpose, codes and example queries: [DATA
 
 ## Not yet done
 
-Unit tests (pytest) will be added once the whole pipeline is in place.
+Unit tests (pytest) will be added once the whole pipeline is in place. So far `tests/` covers the Contract changes
+page's links, versions and AI change check (model mocked): `.venv\Scripts\python -m pytest tests`.

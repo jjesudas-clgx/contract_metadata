@@ -16,6 +16,7 @@ from core import data, graph, review
 SIDE_KEY = "side"
 DASHBOARD_PAGE = "app_pages/operations_dashboard.py"
 GRAPH_PAGE = "app_pages/knowledge_graph.py"
+CHANGES_PAGE = "app_pages/contract_changes.py"
 DOCUMENTS_PAGE = "app_pages/document_repository.py"
 REVIEW_PAGE = "app_pages/human_review.py"
 ASSISTANT_PAGE = "app_pages/ai_assistant.py"
@@ -146,6 +147,11 @@ def open_family(doc: pd.Series | dict[str, Any]) -> None:
     """Open a document's contract family on the Contract relationships page."""
     st.switch_page(GRAPH_PAGE, query_params=link_params(
         str(doc["side"]), focus=graph.FOCUS_DOCUMENT, document=str(doc["doc_option"])))
+
+
+def open_changes(client: str) -> None:
+    """Open a client's documents on the Contract changes page."""
+    st.switch_page(CHANGES_PAGE, query_params=link_params(client=client))
 
 
 def open_queue(name: str) -> None:

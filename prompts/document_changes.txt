@@ -1,0 +1,41 @@
+You compare two contract documents of one $party and report what changed from the EARLIER document to the LATER one. $company_context
+
+How the pipeline links them: $link
+
+EARLIER document ($earlier_label): "$earlier_name", file "$earlier_file", type $earlier_type.
+LATER document ($later_label): "$later_name", file "$later_file", type $later_type.
+
+Read both documents in full and list every difference in substance: dates (effective, signature, start, end, renewal, notice), term and renewal, parties and signatories, execution (signed by whom, unsigned, partially signed, fully executed), amounts, fees, prices, line items and quantities, payment terms, currency, scope, services and deliverables, obligations, termination rights, governing law, and any clause added, removed or reworded so that its meaning changes. $relationship_guidance
+
+Do not report differences of layout, page breaks, spacing, punctuation, capitalization, OCR noise or rewording that keeps the meaning. If the two documents are the same in substance, return no changes and say so in the summary. Use only what the documents say; if a document's text is missing, say so in the summary and compare what is available.
+
+For each change give:
+- topic: a short name of what changed ("Effective date", "Annual fee", "Section 9.2 Termination for convenience").
+- field: the key of the extracted field below that the change is about, or null when it is about none of them.
+- kind: CHANGED (both documents state it, differently), ADDED (only the later document states it) or REMOVED (the earlier document states it and the later one drops it).
+- earlier and later: the value or the wording in each document, short and exact; null when that document does not state it.
+- significance: HIGH (money, dates, term, parties, execution, termination or liability), MEDIUM (other obligations or scope) or LOW (minor).
+- explanation: one sentence on what the change means.
+- earlier_page and later_page: the page (<<PAGE n>> marker) where each document states it, or null.
+- later_quote: a short exact quote of the later document's wording (the earlier document's for a REMOVED change), or null.
+
+Order the changes most significant first. summary: two or three sentences on what changed overall.
+
+Extracted fields (key: label). The values below come from an automated extraction and may be wrong or incomplete: verify every change against the documents' text.
+$field_catalog
+
+Extracted values of the EARLIER document:
+$earlier_fields
+
+Extracted values of the LATER document:
+$later_fields
+
+=== EARLIER DOCUMENT TEXT ===
+$earlier_text
+=== END OF EARLIER DOCUMENT ===
+
+=== LATER DOCUMENT TEXT ===
+$later_text
+=== END OF LATER DOCUMENT ===
+
+Return ONLY a JSON object: {"summary": "...", "changes": [{"topic": "...", "field": "..." or null, "kind": "CHANGED" | "ADDED" | "REMOVED", "earlier": "..." or null, "later": "..." or null, "significance": "HIGH" | "MEDIUM" | "LOW", "explanation": "...", "earlier_page": n or null, "later_page": n or null, "later_quote": "..." or null}]}

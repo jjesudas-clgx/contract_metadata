@@ -61,6 +61,8 @@ dashboard_pages = [
             url_path="documents", visibility=dashboard),
     st.Page("app_pages/knowledge_graph.py", title="Contract relationships", icon=":material/hub:",
             url_path="knowledge-graph", visibility=dashboard),
+    st.Page("app_pages/contract_changes.py", title="Contract changes", icon=":material/difference:",
+            url_path="changes", visibility=dashboard),
     st.Page("app_pages/human_review.py", title="Human review", icon=":material/fact_check:", url_path="review",
             visibility=dashboard),
     st.Page("app_pages/ai_assistant.py", title="AI contract assistant", icon=":material/smart_toy:",
