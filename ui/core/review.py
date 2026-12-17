@@ -21,7 +21,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -45,7 +45,9 @@ NONE = "__none__"  # no client / no parent
 AUTOMATIC = "(automatic)"  # review_decisions.changes.new_value of a choice handed back to the linker
 APPLYING = ("APPROVED", "CORRECTED")  # decisions that save the reviewer's corrections
 EDITABLE_TYPES = ("string", "number", "date", "integer", "boolean", "string_list")
+NUMBER_TYPES = ("number", "integer")
 NOT_STATED = "Not stated"
+NOT_EXTRACTED = "NOT_EXTRACTED"  # a FieldView source: outside the field set the document was read with
 _BOOL_OPTIONS = ["Yes", "No"]
 _MIN_DATE, _MAX_DATE = date(1950, 1, 1), date(2100, 12, 31)
 _TYPE_RELATIONSHIP = {"AMENDMENT": "AMENDS", "CHANGE_REQUEST": "AMENDS", "ADDENDUM": "ADDENDUM_TO",
@@ -262,6 +264,59 @@ def section_of(name: str) -> str:
     return _SECTION_OF.get(name, OTHER_SECTION)
 
 
+SUBFIELD_LABELS = {"acv": "ACV", "tcv": "TCV", "bu_code": "BU code", "product_or_service": "Product or service",
+                   "period_label": "Period", "unit_of_measure": "Unit", "billing_frequency": "Billing"}
+
+
+def subfield_label(name: str) -> str:
+    """A struct or line item sub-field's name for people, such as 'ACV' or 'Unit price'."""
+    return SUBFIELD_LABELS.get(name) or data.humanize_field(name).capitalize()
+
+
+def number_text(value: Any) -> str:
+    """'3828000' -> '3,828,000'; '0.375' -> '0.375'."""
+    number = pd.to_numeric(value, errors="coerce")
+    if pd.isna(number):
+        return str(value)
+    return f"{float(number):,.6f}".rstrip("0").rstrip(".")
+
+
+def subfield_text(name: str, kind: str | None, value: Any) -> str:
+    if name == "percent":  # a fraction: 0.05 is 5%
+        number = pd.to_numeric(value, errors="coerce")
+        return f"{float(number) * 100:g}%" if pd.notna(number) else str(value)
+    return number_text(value) if kind in NUMBER_TYPES else str(value)
+
+
+def _date_of(value: Any) -> date | None:
+    """A stored date (a date or an ISO string, as the pipeline writes it) as a date; None when it is not one."""
+    if isinstance(value, date):
+        return value if pd.notna(value) else None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:  # pandas reads the other spellings, slowly
+        when = pd.to_datetime(value, errors="coerce")
+        return when.date() if pd.notna(when) else None
+
+
+def metadata_text(spec: FieldSpec, value: Any) -> str:
+    """A stored Job Aid value as text, such as 01 May 2011 or 3,828,000; empty when there is no value."""
+    if value is None or value == "" or value == [] or value == {}:
+        return ""
+    if spec.type == "date":
+        when = _date_of(value)
+        return when.strftime("%d %b %Y") if when is not None else str(value)
+    if spec.type in NUMBER_TYPES:
+        return number_text(value)
+    if spec.type == "struct" and isinstance(value, dict):
+        kinds = dict(spec.struct_fields)
+        return " · ".join(f"{subfield_label(name)}: {subfield_text(name, kinds.get(name), part)}"
+                          for name, part in value.items() if part not in (None, ""))
+    if spec.type == "struct_list" and isinstance(value, list):
+        return f"{len(value):,} item{'' if len(value) == 1 else 's'}"
+    return " ".join(display_value(spec, value).split())
+
+
 @dataclass(frozen=True)
 class FieldView:
     spec: FieldSpec
@@ -328,6 +383,15 @@ def field_views(rv: Review, doc_type: str | None = None) -> list[FieldView]:
             attention=bool(issues) or (not rv.failed and spec.name in required and applicable and is_empty(value)),
         ))
     return out
+
+
+def job_aid_views(rv: Review) -> list[FieldView]:
+    """Every Job Aid field of the document's side in Job Aid order, with its value and provenance. Fields outside the
+    field set the document was read with are NOT_EXTRACTED."""
+    have = {spec.name for spec in rv.cfg.fields}
+    views = field_views(replace(rv, cfg=side_config(rv.side)))
+    return [view if view.name in have or view.source != "NOT_FOUND" else replace(view, source=NOT_EXTRACTED)
+            for view in views if view.spec is not CLIENT_NAME]
 
 
 def sections(views: list[FieldView]) -> list[tuple[str, list[FieldView]]]:

@@ -4,7 +4,6 @@ found, the model's confidence and the quote."""
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
 from datetime import date
 from pathlib import PurePosixPath
 from typing import Any
@@ -12,7 +11,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core import charts, components, data, documents, review
+from core import charts, components, data, documents, export, review
 from core.components import card_header, date_text, facts, md
 from contract_pipeline.parse import IMAGE_KINDS  # noqa: E402 - core.data puts the project root on sys.path
 from contract_pipeline.pipeline import SUFFIXES  # noqa: E402
@@ -58,8 +57,8 @@ LINE_ITEMS_HEIGHT = 320
 QUOTE_CHARS = 200
 PARENT_CHARS = 60
 SHOW_ALL, SHOW_FOUND, SHOW_MISSING = "All fields", "With a value", "Without a value"
-NUMBER_TYPES = ("number", "integer")
-NOT_EXTRACTED = "NOT_EXTRACTED"  # outside the field set the document was read with
+NUMBER_TYPES = review.NUMBER_TYPES
+NOT_EXTRACTED = review.NOT_EXTRACTED
 # Where a value came from (field_provenance.source); DOCUMENT and INHERITED also name the page and the document
 SOURCE_TEXT = {
     "MANUAL": ":blue[:material/person:] Set by a reviewer",
@@ -70,8 +69,6 @@ EMPTY_TEXT = {"NOT_APPLICABLE": "Not applicable to this document type", NOT_EXTR
 SOURCE_LABELS = {"DOCUMENT": "This document", "INHERITED": "Parent agreement", "MANUAL": "Reviewer",
                  "DEFAULT": "Default", "CLASSIFICATION": "Document type", "NOT_FOUND": "Not found",
                  "NOT_APPLICABLE": "Not applicable", NOT_EXTRACTED: "Not extracted"}
-SUBFIELD_LABELS = {"acv": "ACV", "tcv": "TCV", "bu_code": "BU code", "product_or_service": "Product or service",
-                   "period_label": "Period", "unit_of_measure": "Unit", "billing_frequency": "Billing"}
 
 
 def plural(count: int, word: str) -> str:
@@ -544,57 +541,12 @@ def reader(ref: documents.FileRef, title: str) -> None:
 
 
 # ------------------------------------------------------------------ Job Aid metadata
-def number_text(value: Any) -> str:
-    """'3828000' -> '3,828,000'; '0.375' -> '0.375'."""
-    number = pd.to_numeric(value, errors="coerce")
-    if pd.isna(number):
-        return str(value)
-    return f"{float(number):,.6f}".rstrip("0").rstrip(".")
-
-
-def subfield_label(name: str) -> str:
-    return SUBFIELD_LABELS.get(name) or data.humanize_field(name).capitalize()
-
-
-def subfield_text(name: str, kind: str | None, value: Any) -> str:
-    if name == "percent":  # a fraction: 0.05 is 5%
-        number = pd.to_numeric(value, errors="coerce")
-        return f"{float(number) * 100:g}%" if pd.notna(number) else str(value)
-    return number_text(value) if kind in NUMBER_TYPES else str(value)
-
-
-def metadata_text(spec: review.FieldSpec, value: Any) -> str:
-    """A stored Job Aid value as text, such as 01 May 2011 or 3,828,000; empty when there is no value."""
-    if value is None or value == "" or value == [] or value == {}:
-        return ""
-    if spec.type == "date":
-        return date_text(pd.to_datetime(value, errors="coerce")) or str(value)
-    if spec.type in NUMBER_TYPES:
-        return number_text(value)
-    if spec.type == "struct" and isinstance(value, dict):
-        kinds = dict(spec.struct_fields)
-        return " · ".join(f"{subfield_label(name)}: {subfield_text(name, kinds.get(name), part)}"
-                          for name, part in value.items() if part not in (None, ""))
-    if spec.type == "struct_list" and isinstance(value, list):
-        return plural(len(value), "item")
-    return " ".join(review.display_value(spec, value).split())
-
-
 def has_value(view: review.FieldView) -> bool:
-    return bool(metadata_text(view.spec, view.value))
-
-
-def job_aid_views(rv: review.Review) -> list[review.FieldView]:
-    """Every Job Aid field of the document's side in Job Aid order, with its value and provenance. Fields outside the
-    field set the document was read with are NOT_EXTRACTED."""
-    have = {spec.name for spec in rv.cfg.fields}
-    views = review.field_views(replace(rv, cfg=review.side_config(rv.side)))
-    return [view if view.name in have or view.source != "NOT_FOUND" else replace(view, source=NOT_EXTRACTED)
-            for view in views if view.spec is not review.CLIENT_NAME]
+    return bool(review.metadata_text(view.spec, view.value))
 
 
 def value_cell(view: review.FieldView) -> str:
-    text = metadata_text(view.spec, view.value)
+    text = review.metadata_text(view.spec, view.value)
     return md(text) if text else f":gray[{EMPTY_TEXT.get(view.source, 'Not found')}]"
 
 
@@ -640,7 +592,7 @@ def csv_value(spec: review.FieldSpec, value: Any) -> str | None:
         return review.text_value(value)
     if spec.type in ("date", *NUMBER_TYPES):
         return None if value in (None, "") else str(value)
-    return metadata_text(spec, value) or None
+    return review.metadata_text(spec, value) or None
 
 
 def metadata_csv(views: list[review.FieldView], names: dict[str, str]) -> bytes:
@@ -666,9 +618,9 @@ def line_items(spec: review.FieldSpec, items: list[Any]) -> None:
     for name, kind in kinds.items():
         if kind in NUMBER_TYPES:
             table[name] = pd.to_numeric(table[name], errors="coerce")
-            config[name] = st.column_config.NumberColumn(subfield_label(name), format="localized")
+            config[name] = st.column_config.NumberColumn(review.subfield_label(name), format="localized")
         else:
-            config[name] = st.column_config.TextColumn(subfield_label(name),
+            config[name] = st.column_config.TextColumn(review.subfield_label(name),
                                                        width="large" if name == "description" else "medium")
     st.dataframe(table, column_config=config, hide_index=True, placeholder="—",
                  height="content" if len(table) <= 8 else LINE_ITEMS_HEIGHT,
@@ -697,7 +649,7 @@ def metadata_card(doc: pd.Series, names: dict[str, str]) -> None:
                        icon=":material/error:")
             return
 
-        views = job_aid_views(rv)
+        views = review.job_aid_views(rv)
         numbers = list(dict.fromkeys(view.spec.no for view in views))
         found = {view.spec.no for view in views if has_value(view)}
         shared = [no for no in numbers if sum(view.spec.no == no for view in views) > 1]
@@ -940,19 +892,31 @@ with ingestion_col:
     ingestion_card(docs, queued, target, bucket_error, tz)
 
 view = apply_filters(docs, chosen, tz)
+names = dict(zip(dataset.docs["document_id"], dataset.docs["display_name"]))
 browser(view, filter_queue(queued, chosen, tz), len(docs) + len(queued), dataset.rels,
-        data.version_chains(dataset.docs), data.linked_counts(dataset.rels), chosen["date_field"], tz,
-        dict(zip(dataset.docs["document_id"], dataset.docs["display_name"])))
+        data.version_chains(dataset.docs), data.linked_counts(dataset.rels), chosen["date_field"], tz, names)
 
-actions.badge(components.scope_text(docs), icon=":material/filter_alt:", color="gray")
+scope = components.scope_text(docs)
+listed = scope if len(view) == len(docs) else f"{scope} · {len(view):,} match the filters"
+actions.badge(scope, icon=":material/filter_alt:", color="gray")
 actions.download_button(
-    "Export",
+    "Export metadata",
+    data=lambda: export.export_metadata(view, names, tz, listed, str(dataset.loaded_at)),
+    file_name=export.FILE_NAME,
+    mime=export.MIME,
+    icon=":material/table_view:",
+    on_click="ignore",
+    disabled=view.empty,
+    help=f"Every Job Aid field of the {plural(len(view), 'document')} listed, in one formatted Excel workbook",
+)
+actions.download_button(
+    "Export list",
     data=lambda: data.export_documents(view),
     file_name="contract_documents.csv",
     mime="text/csv",
     icon=":material/download:",
     on_click="ignore",
-    help="The documents that match the filters, with their metadata, as CSV",
+    help="The documents that match the filters, with their status and review notes, as CSV",
 )
 if actions.button("Upload documents", icon=":material/cloud_upload:", type="primary"):
     st.session_state.pop(UPLOAD_RESULT, None)
