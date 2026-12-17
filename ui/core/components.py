@@ -56,7 +56,7 @@ def highlight_text(text: str, quote: str | None) -> str:
     if not found:
         return block(text)
     marked = md(" ".join(found.group().split()))
-    return f"{block(text[:found.start()])}:orange-background[{marked}]{block(text[found.end():])}"
+    return f"{block(text[:found.start()])}:green-background[{marked}]{block(text[found.end():])}"
 
 
 def page_header(title: str, icon: str, caption: str) -> DeltaGenerator:

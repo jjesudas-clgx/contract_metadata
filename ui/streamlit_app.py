@@ -32,16 +32,16 @@ with st.sidebar, st.container(key="app_sidebar"):
         icon=":material/refresh:",
         type="tertiary",
         on_click=data.refresh,
-        help=f"Read the latest results from BigQuery now instead of waiting for the {data.CACHE_MINUTES}-minute "
-             "cache to expire.",
+        help=f"Load the latest results now instead of waiting for the automatic refresh every "
+             f"{data.CACHE_MINUTES} minutes.",
     )
     status = st.empty()
     upload_mode = st.toggle(
         "Manual upload",
         key=UPLOAD_MODE_KEY,
         bind="query-params",
-        help="Switch from the dashboard to uploading new seller and vendor contracts and processing them with the "
-             "pipeline. Switch off to return to the dashboard.",
+        help="Switch from the dashboard to uploading new seller and vendor contracts and processing them. Switch off "
+             "to return to the dashboard.",
     )
 
 # The sidebar's content fills the window's height, so the mode switch sits in its bottom-left corner. The offset is

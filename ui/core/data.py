@@ -124,7 +124,7 @@ PENDING_DECISIONS = {
     "CORRECTED": ("Corrections awaiting approval", "Corrected by {reviewer}; approve it to finish the review"),
     "REOPENED": ("Reopened by a reviewer", "Reopened by {reviewer}"),
     "REEXTRACT_REQUESTED": ("Re-extraction requested",
-                            "{reviewer} asked for the file to be extracted again; run the pipeline for it"),
+                            "{reviewer} asked for the file to be processed again"),
 }
 
 LINK_MATCHED = "Matched"
@@ -148,7 +148,8 @@ class ReviewCategory:
 REVIEW_CATEGORIES = {
     "processing": ReviewCategory(
         "Processing failure", "red", ":material/error:",
-        "The model could not process these files. Re-run them; if the content was blocked, check the file.",
+        "The AI service could not process these files. Process them again; if a file was blocked, check that it "
+        "is a contract.",
     ),
     "classification": ReviewCategory(
         "Classification check", "orange", ":material/category:",
@@ -157,7 +158,7 @@ REVIEW_CATEGORIES = {
     "client": ReviewCategory(
         "Client resolution", "orange", ":material/domain:",
         "No client is named on page 1 or in the document's introduction, or the named client differs from the "
-        "contract family. Confirm the client, or add the name to config/clients.json.",
+        "contract family. Confirm the client, or pick the right one.",
     ),
     "link": ReviewCategory(
         "Unresolved relationship", "violet", ":material/link_off:",
@@ -176,7 +177,7 @@ REVIEW_CATEGORIES = {
     # Not a pipeline prefix: the UI adds this item while a reviewer's decision leaves the review open.
     "reviewer": ReviewCategory(
         "Reviewer follow-up", "green", ":material/rate_review:",
-        "A reviewer saved corrections, reopened the document or asked for it to be extracted again. Approve or "
+        "A reviewer saved corrections, reopened the document or asked for it to be processed again. Approve or "
         "reject it to finish the review.",
     ),
 }

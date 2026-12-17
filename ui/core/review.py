@@ -88,7 +88,7 @@ _SECTION_ORDER = {name: i for i, name in enumerate(_SECTION_OF)}
 CLIENT_NAME = FieldSpec(
     no="", name="client_name", label="Client name as written", type="string", scope="DOCUMENT", inherit=False,
     description="The client as the document names it, in the parties clause of its introduction or the opening block "
-                "of page 1. The linker resolves the client from it unless a reviewer sets the client.",
+                "of page 1. The client is matched from it unless a reviewer sets the client.",
     instructions="",
 )
 
@@ -224,20 +224,21 @@ def discard(document_id: str) -> None:
 
 
 def scope_text(rv: Review) -> str:
-    """Which field set and pages the extraction covered, e.g. 'Relationship field set, read from page 1'. From prompt
-    v3 the full field set includes the Job Aid metadata call, which reads every page even in a first-page run; from v4
-    a first-page run also reads the pages before the document's introduction when it starts after page 1."""
+    """Which fields and pages the extraction covered, in reviewer terms, e.g. 'Relationship fields, read from page 1'.
+    From prompt v3 the full field set includes the Job Aid metadata call, which reads every page even in a first-page
+    run; from v4 a first-page run also reads the pages before the document's introduction when it starts after
+    page 1."""
     version = rv.row.get("prompt_version") or ""
     field_set = field_set_of(version) or ALL_FIELDS
-    name = "Full" if field_set == ALL_FIELDS else field_set.replace("_", " ").capitalize()
+    name = "All" if field_set == ALL_FIELDS else field_set.replace("_", " ").capitalize()
     if "-full-document-" in version:
-        return f"{name} field set, read from every page"
+        return f"{name} fields, read from every page"
     match = re.match(r"v(\d+)-", version)
     release = int(match.group(1)) if match else 0
     pages = "page 1 up to the introduction" if release >= 4 else "page 1"
     if field_set == ALL_FIELDS and release >= 3:
-        return f"{name} field set: Job Aid metadata read from every page, link fields from {pages}"
-    return f"{name} field set, read from {pages}"
+        return f"All fields: contract details read from every page, parties and links from {pages}"
+    return f"{name} fields, read from {pages}"
 
 
 def unextracted(rv: Review) -> list[FieldSpec]:
@@ -275,7 +276,9 @@ class FieldView:
     applicable: bool
     editable: bool
     issues: tuple[str, ...]  # review reasons about this field
-    attention: bool  # flagged, low confidence, unverified evidence, or required and missing
+    # Flagged by a review reason, or required and empty. A quote the metadata call gave that is not in the text is
+    # not flagged (its evidence may explain a derived value), so only its chip warns.
+    attention: bool
 
     @property
     def name(self) -> str:
@@ -309,8 +312,6 @@ def field_views(rv: Review, doc_type: str | None = None) -> list[FieldView]:
         issues = tuple(data.parse_reason(r)[2] for r in reasons
                        if re.search(rf"\b{re.escape(spec.name)}\b", r.partition(":")[2]))
         confidence, verified, value = p.get("confidence"), p.get("quote_verified"), row.get(spec.name)
-        doubtful = source == "DOCUMENT" and (verified is False or (confidence is not None
-                                                                   and confidence < rv.min_confidence))
         out.append(FieldView(
             spec=spec,
             value=value,
@@ -324,7 +325,7 @@ def field_views(rv: Review, doc_type: str | None = None) -> list[FieldView]:
             applicable=applicable,
             editable=(not rv.failed and applicable and not spec.from_classification and spec.type in EDITABLE_TYPES),
             issues=issues,
-            attention=bool(issues) or doubtful or (spec.name in required and applicable and is_empty(value)),
+            attention=bool(issues) or (not rv.failed and spec.name in required and applicable and is_empty(value)),
         ))
     return out
 
@@ -373,9 +374,9 @@ def chip(view: FieldView, names: dict[str, str], min_confidence: float = 0.7) ->
     if view.source == "NOT_APPLICABLE":
         return Chip("N/A", "gray", None, "Does not apply to this document type")
     if view.source == "NOT_FOUND":
-        return Chip("Not found", "gray", None, "Not found in the pages the model read")
+        return Chip("Not found", "gray", None, "Not found in the pages the AI read")
     if view.source == "DEFAULT":
-        return Chip("Default", "gray", None, "Not stated in the document or its parent agreement: the configured "
+        return Chip("Default", "gray", None, "Not stated in the document or its parent agreement: the standard "
                                              "default applies")
     if view.source == "INHERITED":
         parent = names.get(view.source_document_id or "", "its parent agreement")
@@ -575,7 +576,7 @@ def parent_choices(candidates: pd.DataFrame, state: ParentState, names: dict[str
         relation = data.RELATIONSHIP_LABELS.get(state.current_relationship or "", "Linked to")
         auto = f"Automatic · {relation.lower()} {names.get(state.current, 'a document')}"
     else:
-        auto = "Automatic · let the linker choose"
+        auto = "Automatic · picked from the agreements it cites"
     choices = {AUTO: auto, NONE: "No parent: a standalone agreement"}
     choices.update(zip(candidates["document_id"], candidates["doc_option"]))
     if state.choice not in choices:
@@ -682,7 +683,7 @@ def change_table(rv: Review, draft: Draft, state: ParentState, names: dict[str, 
         before = names.get(state.current or "", "No parent")
         if state.current and state.current_relationship:
             before = f"{data.RELATIONSHIP_LABELS.get(state.current_relationship, state.current_relationship)} {before}"
-        after = {AUTO: "Automatic: the linker chooses", NONE: "No parent"}.get(choice) or \
+        after = {AUTO: "Automatic", NONE: "No parent"}.get(choice) or \
             f"{data.RELATIONSHIP_LABELS.get(relationship or '', relationship)} {names.get(choice, choice)}"
         rows.append(("Parent agreement", before, after))
     return pd.DataFrame(rows, columns=["Field", "Was", "Now"])
@@ -785,8 +786,8 @@ def record(rv: Review, decision: str, *, reviewer: str, comment: str | None, dra
         changes = change_rows(rv, draft, state)
         with LocalResultStore(data.settings().results_dir).lock(rv.side) as free:
             if not free:
-                raise ReviewError(f"A pipeline run is linking the {data.SIDES[rv.side].lower()} documents right now. "
-                                  "Try again when it has finished.")
+                raise ReviewError(f"{data.SIDES[rv.side]} contracts are being processed right now, so changes "
+                                  "can't be saved yet. Try again in a few minutes.")
             stats = relink(rv.cfg, table, [rv.doc_id], registry=registry(), edit=_edit(rv, draft),
                            manual_links=_manual_links(rv, draft, reviewer, comment))
         if stats.get("clients_changed"):

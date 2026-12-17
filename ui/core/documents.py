@@ -26,8 +26,12 @@ from contract_pipeline.store import google_credentials  # noqa: E402
 
 PAGE_SCALE = 1.5  # ~108 dpi: sharp in half the page width
 THUMB_SCALE = 0.4
-_HIGHLIGHT_FILL = (255, 196, 0, 80)
-_HIGHLIGHT_LINE = (230, 160, 0, 200)
+_HIGHLIGHT_FILL = (0, 200, 83, 80)  # the selected value: green, underlined
+_HIGHLIGHT_LINE = (0, 140, 60, 210)
+_MARK_FILL = (255, 235, 59, 55)  # the other quotes on the page: a lighter yellow, with no underline
+_TAG_FOCUS, _TAG_OTHER = (27, 128, 56, 255), (96, 96, 96, 235)
+# Part of the drawn pages' cache key, so pages drawn before a color change aren't shown again.
+_PALETTE = (_HIGHLIGHT_FILL, _HIGHLIGHT_LINE, _MARK_FILL, _TAG_FOCUS, _TAG_OTHER)
 _QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
                          "\u00a0": " ", "\u00ad": None})
 CONTENT_TYPES = {"pdf": "application/pdf",  # by file extension (FileRef.kind) and by parse.file_kind
@@ -174,19 +178,39 @@ def _fragments(quote: str) -> list[str]:
     return [whole] * (len(whole) >= 3) + [p for p in dict.fromkeys(pieces) if len(p) >= 12]
 
 
-def _quote_rects(textpage, quote: str) -> list[tuple[float, float, float, float]]:
-    """Rectangles (left, bottom, right, top in PDF points) of the quote's first occurrence on the page."""
+Rect = tuple[float, float, float, float]
+_ELLIPSIS = re.compile(r"\s*(?:\.{3,}|\u2026)\s*")
+# Words a quote puts in quotation marks, as in "Header on every page: 'Contract ID No. CW301116'". The quote is a
+# description of where its words are, not the words themselves; an apostrophe inside a word does not open a quote.
+_QUOTED = re.compile(r"(?<![\w'\"])['\"]([^'\"]{4,}?)['\"](?!\w)")
+
+
+def _quote_rects(textpage, quotes: list[str]) -> list[list[list[Rect]]]:
+    """For each quote, the passages of its words on the page, each as rectangles (left, bottom, right, top in PDF
+    points): the first occurrence of each part of the quote (an ellipsis joins parts), else of the words it puts in
+    quotation marks."""
     count = textpage.count_chars()
     text = textpage.get_text_range(0, count) if count > 0 else ""
     if not text or len(text) != count:  # char and text indices differ: nothing reliable to map back
-        return []
+        return [[] for _ in quotes]
     haystack, index = _normalized(text)
-    for fragment in _fragments(quote):
-        found = haystack.find(fragment)
-        if found >= 0:
-            start, end = index[found], index[found + len(fragment) - 1] + 1
-            return [textpage.get_rect(i) for i in range(textpage.count_rects(start, end - start))]
-    return []
+
+    def first(candidates: list[str]) -> list[Rect]:
+        for fragment in candidates:
+            found = haystack.find(fragment)
+            if found >= 0:
+                start, end = index[found], index[found + len(fragment) - 1] + 1
+                return [textpage.get_rect(i) for i in range(textpage.count_rects(start, end - start))]
+        return []
+
+    out = []
+    for quote in quotes:
+        passages = [first(_fragments(part)) for part in _ELLIPSIS.split(quote) if part.strip()]
+        if not any(passages):
+            quoted = _QUOTED.findall(_normalized(quote)[0])
+            passages = [first([words.strip()]) for words in dict.fromkeys(quoted)]
+        out.append([rects for rects in passages if rects])
+    return out
 
 
 @dataclass(frozen=True)
@@ -195,17 +219,28 @@ class PageImage:
     width: int
     height: int
     highlighted: bool  # the quote was found and marked
+    marked: tuple[int, ...] = ()  # the 1-based numbers of the marks found and marked
+
+
+def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float = PAGE_SCALE,
+                marks: tuple[str, ...] = ()) -> PageImage | None:
+    """Page ``page`` (1-based) as a PNG, with ``quote`` highlighted when it is found on the page. Each of ``marks``
+    (the quotes of the other values read from the page) is highlighted more lightly and numbered in the margin from
+    1; the quote's number is drawn in the highlight color when it is one of them."""
+    return _render_page(ref, page, quote, scale, marks, _PALETTE)
 
 
 @st.cache_data(ttl="1h", max_entries=96, show_spinner=False)
-def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float = PAGE_SCALE) -> PageImage | None:
-    """Page ``page`` (1-based) as a PNG, with ``quote`` highlighted when it is found on the page."""
+def _render_page(ref: FileRef, page: int, quote: str | None, scale: float, marks: tuple[str, ...],
+                 palette: tuple[tuple[int, int, int, int], ...]) -> PageImage | None:
+    highlight_fill, highlight_line, mark_fill, tag_focus, tag_other = palette
     payload = _pdf(ref)
     if not payload:
         return None
     import pypdfium2 as pdfium
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
 
+    wanted = [quote or "", *marks]
     with parse.PDFIUM:
         pdf = pdfium.PdfDocument(payload)
         try:
@@ -214,11 +249,11 @@ def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float 
             pdf_page = pdf[page - 1]
             try:
                 image = pdf_page.render(scale=scale, rotation=0).to_pil().convert("RGBA")
-                rects = []
-                if quote and quote.strip() and pdf_page.get_rotation() == 0:
+                found: list[list[list[Rect]]] = [[] for _ in wanted]
+                if any(q.strip() for q in wanted) and pdf_page.get_rotation() == 0:
                     textpage = pdf_page.get_textpage()
                     try:
-                        rects = _quote_rects(textpage, quote)
+                        found = _quote_rects(textpage, wanted)
                     finally:
                         textpage.close()
                 left, _, _, top = pdf_page.get_bbox()
@@ -226,17 +261,51 @@ def render_page(ref: FileRef, page: int, quote: str | None = None, scale: float 
                 pdf_page.close()
         finally:
             pdf.close()
-    if rects:
+
+    def box(rect: Rect) -> list[float]:
+        x0, y0, x1, y1 = rect
+        return [(x0 - left) * scale - 1, (top - y1) * scale - 1, (x1 - left) * scale + 1, (top - y0) * scale + 1]
+
+    rects = [rect for passage in found[0] for rect in passage]
+    mark_passages = found[1:]
+    if rects or any(mark_passages):
         overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        for x0, y0, x1, y1 in rects:
-            box = [(x0 - left) * scale - 1, (top - y1) * scale - 1, (x1 - left) * scale + 1, (top - y0) * scale + 1]
-            draw.rectangle(box, fill=_HIGHLIGHT_FILL)
-            draw.line([(box[0], box[3]), (box[2], box[3])], fill=_HIGHLIGHT_LINE, width=2)
+        for mark, passages in zip(marks, mark_passages):
+            if mark != quote:
+                for rect in (r for passage in passages for r in passage):
+                    draw.rectangle(box(rect), fill=mark_fill)
+        for rect in rects:
+            x0, y0, x1, y1 = box(rect)
+            draw.rectangle([x0, y0, x1, y1], fill=highlight_fill)
+            draw.line([(x0, y1), (x1, y1)], fill=highlight_line, width=2)
+        font = ImageFont.load_default(size=max(9, round(8 * scale)))
+        lefts = [box(r)[0] for passages in mark_passages for passage in passages for r in passage]
+        edge = min(lefts) - 6 if lefts else 0.0  # the tags sit in the margin, just left of the highlighted text
+        taken: list[list[float]] = []
+        for number, (mark, passages) in enumerate(zip(marks, mark_passages), start=1):
+            label = str(number)
+            _, _, w, h = draw.textbbox((0, 0), label, font=font)
+            width, height = w + 8, h + 6
+            fill = tag_focus if mark == quote and rects else tag_other
+            for passage in passages:  # a tag at the start of each passage of the quote
+                y = box(passage[0])[1]
+                start, step = max(2.0, edge - width), width + 2
+                # Beside a tag already on the same line: further into the margin, else to its right.
+                spots = [start - k * step for k in range(12) if start - k * step >= 2] + \
+                    [start + k * step for k in range(1, 12)]
+                x = next((s for s in spots if not any(t[0] < s + width and s < t[2] and t[1] < y + height and
+                                                      y < t[3] for t in taken)), start)
+                tag = [x, y, x + width, y + height]
+                taken.append(tag)
+                draw.rounded_rectangle(tag, radius=height / 2, fill=fill)
+                draw.text(((tag[0] + tag[2]) / 2, (tag[1] + tag[3]) / 2), label, font=font, anchor="mm",
+                          fill=(255, 255, 255, 255))
         image = Image.alpha_composite(image, overlay)
     buffer = io.BytesIO()
     image.convert("RGB").save(buffer, format="PNG", optimize=True)
-    return PageImage(buffer.getvalue(), image.width, image.height, bool(rects))
+    marked = tuple(number for number, passages in enumerate(mark_passages, start=1) if passages)
+    return PageImage(buffer.getvalue(), image.width, image.height, bool(rects), marked)
 
 
 # ------------------------------------------------------------------ contracts bucket

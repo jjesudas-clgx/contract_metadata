@@ -9,9 +9,11 @@ import streamlit as st
 
 from core import charts, components, data, graph
 from core.components import bullet_list, card_header, date_text, facts, md
+from core.legend import graph_legend
 
 PANEL_HEIGHT = 720
 TABLE_HEIGHT = 330
+LEGEND_PICKS = "graph_emphasis"  # the legend entries highlighted, as `graph.LegendItem` ids
 FILTER_DEFAULTS: dict[str, Any] = {
     "graph_types": [],
     "graph_relationships": [],
@@ -19,18 +21,10 @@ FILTER_DEFAULTS: dict[str, Any] = {
     "graph_citations": True,
     "graph_versions": True,
     "graph_clients": True,
-    "graph_labels": False,
+    "graph_labels": True,
     "graph_highlight": "",
+    LEGEND_PICKS: [],
 }
-# Non-breaking spaces keep each symbol with its words when the line wraps.
-LEGEND = " · ".join(item.replace(" ", "\u00a0") for item in [
-    ":gray[━━] Matched",
-    ":gray[┈┈] Related to",
-    ":orange[╍╍] Ambiguous match",
-    ":red[╌╌] Cites a document not uploaded",
-    ":gray[◌] Earlier version",
-    ":red[◯] Processing failed",
-])
 
 
 # ------------------------------------------------------------------ callbacks
@@ -189,8 +183,14 @@ def overview_panel(view: graph.GraphView) -> None:
         notes.append(f"{view.filtered_out} document{'s' if view.filtered_out != 1 else ''} hidden by the filters")
     if notes:
         st.markdown("  \n".join(notes))
-    st.caption(":material/touch_app: Click a document, client, citation or relationship to see its details. "
-               "Hover a document or an arrow to see its name. Drag to rearrange, scroll to zoom.")
+    if view.layout == graph.LAYOUT_TREE:
+        st.caption(":material/touch_app: Click a document, client, tag line or curved arrow to see its details. "
+                   "Hover a curved arrow to highlight the two documents it joins. Scroll the graph panel to see "
+                   "every row.")
+    else:
+        st.caption(":material/touch_app: Click a document, client, citation or relationship to see its details. "
+                   "Hover an arrow to highlight it and the two documents it joins, or a document to highlight its "
+                   "links. Drag to rearrange, scroll to zoom.")
 
 
 # ------------------------------------------------------------------ page
@@ -232,12 +232,23 @@ type_options = [t for t in data.TYPE_ORDER if t in set(scoped["type_label"])]
 scoped_rels = rels[rels["from_document_id"].isin(in_scope)]
 relationship_options = [r for r in data.RELATIONSHIP_LABELS.values() if r in set(scoped_rels["relationship_label"])]
 
-filter_col, graph_col, detail_col = st.columns([1.1, 3.2, 1.5], gap="small")
+# Only the open tab runs. Both draw the same view, so the filters keep their values across them.
+tabs = st.tabs(graph.LAYOUT_OPTIONS, key="graph_tab", bind="query-params")
+layout = next((name for name, tab in zip(graph.LAYOUT_OPTIONS, tabs) if tab.open), graph.LAYOUT_NETWORK)
+tab = tabs[graph.LAYOUT_OPTIONS.index(layout)]
+tab.caption("Each document on its own row, indented under the agreement it belongs to, like folders in a file "
+            "browser." if layout == graph.LAYOUT_TREE else
+            "Every relationship as an arrow from a document to the agreement it refers to. Each document type has its "
+            "own color.")
+# A container rather than `st.empty()`: a placeholder is cleared at the start of each run, which would remount the
+# legend component (losing keyboard focus) and make the page jump while the script runs.
+legend_slot = tab.container()
+filter_col, graph_col, detail_col = tab.columns([1.1, 3.2, 1.5], gap="small")
 with filter_col.container(border=True, height=PANEL_HEIGHT):
     with st.container(horizontal=True, vertical_alignment="center"):
         st.markdown("**Filters**")
         st.button("Reset", icon=":material/restart_alt:", type="tertiary", on_click=reset_filters,
-                  help="Show everything again")
+                  help="Show everything again and clear the legend highlights")
     types = st.pills("Document type", type_options, selection_mode="multi", key="graph_types",
                      persist_state="session", help="Show only these types. Leave empty to show all.")
     relationships = st.pills("Relationship", relationship_options, selection_mode="multi",
@@ -251,9 +262,11 @@ with filter_col.container(border=True, height=PANEL_HEIGHT):
     citations = st.toggle("Cited, not uploaded", value=True, key="graph_citations", persist_state="session")
     versions = st.toggle("Earlier versions", value=True, key="graph_versions", persist_state="session")
     client_nodes = st.toggle("Client nodes", value=True, key="graph_clients", persist_state="session")
-    labels = st.toggle("Relationship labels", value=False, key="graph_labels", persist_state="session",
-                       help="Name every relationship on its arrow. Easiest to read with one family in focus; "
-                            "hovering an arrow names it anyway.")
+    labels = st.toggle("Relationship labels", value=True, key="graph_labels", persist_state="session",
+                       disabled=layout == graph.LAYOUT_TREE,
+                       help="Network graph only: name the relationships on their arrows where there is room. "
+                            "Hovering an arrow names it anyway. The family tree always names them in the tag after "
+                            "each document.")
     highlight = st.text_input("Highlight", key="graph_highlight", placeholder="Find a document",
                               icon=":material/search:", persist_state="session")
 
@@ -266,8 +279,13 @@ filters = graph.Filters(
     clients=client_nodes,
     labels=labels,
     highlight=highlight or "",
+    layout=layout,
+    emphasis=tuple(st.session_state.get(LEGEND_PICKS, [])),
 )
 view = graph.build(docs, rels, focus, selection, filters)
+if view.nodes:
+    with legend_slot.container(border=True):
+        graph_legend(view.legend, view.emphasis, LEGEND_PICKS)
 
 picked: graph.NodeRef | graph.LinkRef | None = None
 with graph_col.container(border=True, height=PANEL_HEIGHT):
@@ -275,15 +293,18 @@ with graph_col.container(border=True, height=PANEL_HEIGHT):
         st.info("No documents match this view. Choose another client or document, or reset the filters.",
                 icon=":material/filter_alt_off:")
     else:
+        if layout == graph.LAYOUT_TREE and view.layout != graph.LAYOUT_TREE:
+            st.caption(":material/info: This view has too many documents for a family tree, so it is drawn as a "
+                       "network graph. Explore by client or document to see a family tree.")
+        noun = "Family tree" if view.layout == graph.LAYOUT_TREE else "Relationship graph"
         event = st.echarts_chart(
             view.spec,
-            height=graph.CHART_HEIGHT,
+            height=view.height,
             on_select="rerun",
             key=graph.view_key("graph", focus, selection, components.current_side(), graph.layout_key(filters)),
-            alt=f"Relationship graph of {len(view.docs)} document{'s' if len(view.docs) != 1 else ''}",
+            alt=f"{noun} of {len(view.docs)} document{'s' if len(view.docs) != 1 else ''}",
         )
         picked = graph.selected(view, event.selection)
-        st.caption(LEGEND)
 
 with detail_col.container(border=True, height=PANEL_HEIGHT):
     by_id = view.docs.set_index("document_id")

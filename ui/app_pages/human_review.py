@@ -5,13 +5,14 @@ reviewer (MANUAL) values that the pipeline keeps, and every decision is recorded
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 
 import pandas as pd
 import streamlit as st
 from streamlit.errors import StreamlitAPIException
 
-from core import charts, components, data, documents, review
+from core import charts, components, data, documents, reasons, review
 from core.components import card_header, highlight_text, md
 
 VIEW_HEIGHT = 640
@@ -30,9 +31,9 @@ STATUS_ICONS = {
     data.STATUS_REJECTED: ":material/block:",
 }
 CLIENT_CHIPS = {
-    "REGISTRY": review.Chip("Registered", "green", ":material/verified:", "Matched to a client in config/clients.json"),
+    "REGISTRY": review.Chip("Registered", "green", ":material/verified:", "Matched to a registered client"),
     "AUTO": review.Chip("Auto-created", "gray", None,
-                        "Not in config/clients.json: created from the name on page 1 or in the introduction"),
+                        "Not a registered client yet: created from the name on page 1 or in the introduction"),
     "FAMILY": review.Chip("Family", "violet", ":material/subdirectory_arrow_right:",
                           "No client named on page 1 or in the introduction: taken from the contract family"),
     "MANUAL": review.Chip("Reviewer", "blue", ":material/person:", "Set by a reviewer"),
@@ -146,7 +147,7 @@ def type_chip(rv: review.Review, draft: review.Draft) -> review.Chip:
     confidence = rv.row.get("classification_confidence")
     reason = rv.row.get("classification_reason")
     if confidence is None:
-        return review.Chip("Unscored", "gray", None, reason or "The model gave no confidence")
+        return review.Chip("Unscored", "gray", None, reason or "The AI gave no confidence")
     return review.Chip(f"{confidence:.0%}", review.confidence_color(confidence, rv.min_classification), None,
                        f"Classified with {confidence:.0%} confidence" + (f": {reason}" if reason else ""))
 
@@ -175,7 +176,7 @@ def parent_chip(rv: review.Review, draft: review.Draft, state: review.ParentStat
     if state.current:
         confidence = link["link_confidence"] if link is not None else None
         scored = confidence is not None and pd.notna(confidence)
-        found = f"Found by {state.method.lower()}" if state.method else "Linked by the pipeline"
+        found = f"Found by {state.method.lower()}" if state.method else "Linked automatically"
         return review.Chip(f"{confidence:.0%}" if scored else "Linked",
                            review.confidence_color(confidence, 0.5) if scored else "green", None,
                            found + (f" with {confidence:.0%} confidence" if scored else ""))
@@ -272,7 +273,7 @@ def kpi_row(docs: pd.DataFrame, decisions: pd.DataFrame) -> None:
     waiting = pd.Timestamp.now(tz="UTC") - awaiting["uploaded_at"].min() if len(awaiting) else None
     with st.container(horizontal=True, gap="small"):
         st.metric("Awaiting review", f"{len(awaiting):,}", icon=":material/pending_actions:", border=True,
-                  help="Flagged by the pipeline or left open by a reviewer, and not yet approved or rejected")
+                  help="Flagged by the automatic checks or left open by a reviewer, and not yet approved or rejected")
         st.metric("Largest queue", f"{int(queues['documents'].iloc[0]):,}" if len(queues) else "—",
                   queues["category"].iloc[0] if len(queues) else None, delta_color="off", delta_arrow="off",
                   icon=":material/inbox:", border=True,
@@ -288,9 +289,10 @@ def kpi_row(docs: pd.DataFrame, decisions: pd.DataFrame) -> None:
 
 # ------------------------------------------------------------------ document viewer
 @st.fragment
-def viewer(rv: review.Review, focus: review.FieldView | None) -> None:
+def viewer(rv: review.Review, views: list[review.FieldView]) -> None:
     """The source file page by page with the evidence highlighted (a PDF, or the pages the pipeline made of an email
     and its attachments or of an image), or a Word file as text."""
+    focus = focus_view(rv, views)  # here, not passed in: the legend's buttons rerun only this fragment
     ref = documents.FileRef.of(rv.doc)
     with st.container(border=True):
         try:
@@ -308,7 +310,7 @@ def viewer(rv: review.Review, focus: review.FieldView | None) -> None:
             st.info(f"{documents.missing_note(ref)} It can't be shown.", icon=":material/draft:")
             return
         if pages:
-            pdf_view(rv, ref, pages, focus)
+            pdf_view(rv, ref, pages, views, focus)
         else:
             text_view(rv, ref, focus)
 
@@ -320,7 +322,8 @@ def download(controls, ref: documents.FileRef) -> None:
         on_click="ignore", type="tertiary", help="Download the original file")
 
 
-def pdf_view(rv: review.Review, ref: documents.FileRef, pages: int, focus: review.FieldView | None) -> None:
+def pdf_view(rv: review.Review, ref: documents.FileRef, pages: int, views: list[review.FieldView],
+             focus: review.FieldView | None) -> None:
     doc_id = rv.doc_id
     page_key, search_key = f"rv_page_{doc_id}", f"rv_search_{doc_id}"
     if page_key not in st.session_state:
@@ -359,19 +362,32 @@ def pdf_view(rv: review.Review, ref: documents.FileRef, pages: int, focus: revie
                 st.caption("Not found. " + ("The file is scanned, so its pages have no text to search."
                                             if scanned else "Try a shorter phrase."))
 
+    # Every value read from a page is highlighted on it and numbered, unless a search highlights its matches instead.
+    evidence = [v for v in views if v.applicable and v.has_evidence(doc_id)]
+    counts = Counter(int(v.page or 0) for v in evidence)
+    searching = page in hits
+    on_page = [] if searching else [v for v in evidence if v.page == page]
     evidence_here = focus is not None and focus.has_evidence(doc_id) and focus.page == page
-    quote = term if page in hits else focus.quote if evidence_here and focus is not None else None
+    quote = term if searching else focus.quote if evidence_here and focus is not None else None
     with st.container(horizontal=True, gap="small"):
         if pages > 1:
-            thumbnails(ref, doc_id, page_key, page, pages)
+            thumbnails(ref, doc_id, page_key, page, pages, counts)
         with st.container(height=VIEW_HEIGHT, border=False):
             with st.spinner("Drawing the page…"):
-                image = documents.render_page(ref, page, quote, documents.PAGE_SCALE)
+                image = documents.render_page(ref, page, quote, documents.PAGE_SCALE,
+                                              tuple(str(v.quote) for v in on_page))
             if image is None:
                 st.warning("This page could not be drawn.", icon=":material/broken_image:")
             else:
                 st.image(image.png, width="stretch", alt=f"Page {page} of {ref.name}")
 
+    if on_page and image is not None:
+        evidence_legend(doc_id, page, on_page, focus, image, scanned)
+    elif not searching and counts:
+        listed = [str(p) for p in sorted(counts)]
+        where = listed[0] if len(listed) == 1 else f"{', '.join(listed[:-1])} and {listed[-1]}"
+        st.caption(f":material/format_quote: No values were read from this page. They were read from "
+                   f"{'page' if len(listed) == 1 else 'pages'} {where}.")
     if focus is None or not focus.has_evidence(doc_id):
         st.caption(":material/touch_app: Select a page link beside a field to see the quote it was read from.")
         return
@@ -388,16 +404,39 @@ def pdf_view(rv: review.Review, ref: documents.FileRef, pages: int, focus: revie
     st.caption(f"“{md(focus.quote.strip())}”" if focus.quote else "")
 
 
-def thumbnails(ref: documents.FileRef, doc_id: str, page_key: str, page: int, pages: int) -> None:
+def evidence_legend(doc_id: str, page: int, on_page: list[review.FieldView], focus: review.FieldView | None,
+                    image: documents.PageImage, scanned: bool) -> None:
+    """The values read from the page, numbered as their highlights are; selecting one highlights it more strongly."""
+    with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+        st.caption(f"Read from this page · {len(on_page)}", width="content",
+                   help="Each highlight on the page is where a value was read from; its number matches the list. "
+                        "Select a value to underline its passage and show its quote below.")
+        for number, view in enumerate(on_page, start=1):
+            located = number in image.marked
+            missing = ("The page is scanned, so the quote can't be located on it" if scanned else
+                       "The quote doesn't match the page's text exactly: read the page to check it")
+            st.button(f"{number} · {md(view.label)}", key=f"rv_mark_{doc_id}_{view.name}",
+                      type="primary" if focus is not None and view.name == focus.name else "tertiary",
+                      icon=None if located else ":material/location_off:", on_click=show_evidence,
+                      args=(doc_id, view.name, page),
+                      help=f"Show the quote for {view.label}" if located else missing)
+
+
+def thumbnails(ref: documents.FileRef, doc_id: str, page_key: str, page: int, pages: int,
+               counts: Counter[int]) -> None:
+    """A strip of nearby pages; a quote mark on a page's button shows that values were read from it."""
     start = max(1, min(page - THUMB_PAGES // 2, pages - THUMB_PAGES + 1))
     with st.container(width=92, height=VIEW_HEIGHT, gap="xsmall", border=False):
         for number in range(start, min(pages, start + THUMB_PAGES - 1) + 1):
             thumb = documents.render_page(ref, number, None, documents.THUMB_SCALE)
             if thumb is not None:
                 st.image(thumb.png, width="stretch", alt=f"Page {number}")
+            values = counts.get(number, 0)
             with st.container(horizontal=True, horizontal_alignment="center"):
                 st.button(str(number), key=f"rv_thumb_{doc_id}_{number}", on_click=set_page, args=(page_key, number),
-                          type="primary" if number == page else "tertiary", help=f"Show page {number}")
+                          type="primary" if number == page else "tertiary",
+                          icon=":material/format_quote:" if values else None,
+                          help=f"Show page {number}" + (f" · {plural(values, 'value')} read from it" if values else ""))
 
 
 def text_view(rv: review.Review, ref: documents.FileRef, focus: review.FieldView | None) -> None:
@@ -423,33 +462,45 @@ def row(label: str, *, help: str | None = None, required: bool = False):
 
 
 def link_rows(rv: review.Review, draft: review.Draft, state: review.ParentState, clients: dict[str, str],
-              parents: dict[str, str], link: pd.Series | None) -> None:
-    value, chip, _ = row("Document type", help="What kind of agreement this is. It decides which fields apply.")
-    with value:
-        review.type_input(rv)
-    show_chip(chip, type_chip(rv, draft))
-    for detail in review.reason_details(rv.row, "classification"):
-        issue(detail)
-
-    value, chip, _ = row("Client", help="The client the contract is with. Automatic resolves it from the client name "
-                                        "as written on page 1 or in the introduction, or from the contract family.")
-    with value:
-        review.client_input(rv, clients)
-    show_chip(chip, client_chip(rv, draft))
-    for detail in review.reason_details(rv.row, "client"):
-        issue(detail)
-
-    value, chip, _ = row("Parent agreement", help="The agreement this document belongs under. Automatic lets the "
-                                                  "linker choose from the agreements the document cites.")
-    with value:
-        choice = review.parent_input(rv, parents, state)
-    show_chip(chip, parent_chip(rv, draft, state, link))
-    if choice not in (review.AUTO, review.NONE):
-        value, _, _ = row("Relationship", help="How this document relates to its parent agreement")
+              parents: dict[str, str], link: pd.Series | None, only: set[str] | None = None) -> None:
+    """The document type, client and parent rows; ``only`` keeps some of them ('type', 'client', 'parent')."""
+    if only is None or "type" in only:
+        value, chip, _ = row("Document type", help="What kind of agreement this is. It decides which fields apply.")
         with value:
-            review.relationship_input(rv, state)
-    for detail in review.reason_details(rv.row, "link"):
-        issue(detail)
+            review.type_input(rv)
+        show_chip(chip, type_chip(rv, draft))
+        for detail in review.reason_details(rv.row, "classification"):
+            issue(detail)
+
+    if only is None or "client" in only:
+        value, chip, _ = row("Client", help="The client the contract is with. Automatic takes it from the client "
+                                            "name as written on page 1 or in the introduction, or from the contract "
+                                            "family.")
+        with value:
+            review.client_input(rv, clients)
+        show_chip(chip, client_chip(rv, draft))
+        for detail in review.reason_details(rv.row, "client"):
+            issue(detail)
+
+    if only is None or "parent" in only:
+        value, chip, _ = row("Parent agreement", help="The agreement this document belongs under. Automatic picks it "
+                                                      "from the agreements the document cites.")
+        with value:
+            choice = review.parent_input(rv, parents, state)
+        show_chip(chip, parent_chip(rv, draft, state, link))
+        if choice not in (review.AUTO, review.NONE):
+            value, _, _ = row("Relationship", help="How this document relates to its parent agreement")
+            with value:
+                review.relationship_input(rv, state)
+        for detail in review.reason_details(rv.row, "link"):
+            issue(detail)
+
+
+def flagged_links(rv: review.Review) -> set[str]:
+    """The link_rows the pipeline flagged: 'type' for a classification reason, 'client' and 'parent' for client and
+    link reasons."""
+    rows = {"classification": "type", "client": "client", "link": "parent"}
+    return {name for prefix, name in rows.items() if review.reason_details(rv.row, prefix)}
 
 
 def field_row(rv: review.Review, view: review.FieldView, names: dict[str, str], draft: review.Draft) -> None:
@@ -470,68 +521,115 @@ def field_row(rv: review.Review, view: review.FieldView, names: dict[str, str], 
 def schema_card(rv: review.Review, views: list[review.FieldView], draft: review.Draft, state: review.ParentState,
                 names: dict[str, str], clients: dict[str, str], parents: dict[str, str],
                 link: pd.Series | None) -> None:
+    # Needs attention: the fields and link rows a review reason is about, required fields left empty and inputs that
+    # can't be saved; not fields that are only edited.
+    attention = [v for v in views if v.attention or v.name in draft.errors]
+    flagged = flagged_links(rv)
+    counts = {FILTER_ATTENTION: f"{FILTER_ATTENTION} · {len(attention) + len(flagged)}"}
     with st.container(border=True):
         controls = card_header(
             f"{data.SIDES[rv.side]} schema · {plural(len(views), 'field')}", review.scope_text(rv),
-            help="Each value with the model's confidence and the page it was read from. Edit a value to correct it; "
-                 "nothing is saved until you approve or save.")
+            help="Each value with the AI's confidence and the page it was read from. Edit a value to correct it; "
+                 "nothing is saved until you approve or save. Needs attention lists only what a review reason is "
+                 "about and required fields that are empty.")
         with controls:
             show = st.segmented_control(
                 "Show", [FILTER_ALL, FILTER_ATTENTION, FILTER_EDITED], default=FILTER_ALL, required=True,
-                key="rv_filter", persist_state="session", label_visibility="collapsed") or FILTER_ALL
+                format_func=lambda option: counts.get(option, option), key="rv_filter", persist_state="session",
+                label_visibility="collapsed") or FILTER_ALL
         if show == FILTER_ATTENTION:
-            shown = [v for v in views if v.attention or v.name in draft.fields or v.name in draft.errors]
+            shown = attention
         elif show == FILTER_EDITED:
             shown = [v for v in views if v.name in draft.fields or v.name in draft.errors]
         else:
             shown = views
         with st.container(height=SCHEMA_HEIGHT, border=False):
-            with st.expander("Classification and links", expanded=True, icon=":material/account_tree:"):
-                link_rows(rv, draft, state, clients, parents, link)
+            if show != FILTER_ATTENTION:
+                with st.expander("Classification and links", expanded=True, icon=":material/account_tree:"):
+                    link_rows(rv, draft, state, clients, parents, link)
+            elif flagged:
+                with st.expander(f"Classification and links · {len(flagged)}", expanded=True,
+                                 icon=":material/account_tree:"):
+                    link_rows(rv, draft, state, clients, parents, link, only=flagged)
             for section, items in review.sections(shown):
                 with st.expander(f"{section} · {len(items)}", expanded=True, icon=review.SECTION_ICONS[section]):
                     for view in items:
                         field_row(rv, view, names, draft)
-            if not shown:
-                st.caption("No fields need attention." if show == FILTER_ATTENTION else "No values edited yet.")
+            if show == FILTER_ATTENTION and rv.failed:
+                st.caption("Processing failed, so nothing was extracted to check. Extract the file again or reject "
+                           "it.")
+            elif show == FILTER_ATTENTION and not (shown or flagged):
+                st.caption("Nothing needs attention: no field was flagged and every required field has a value.")
+            elif show == FILTER_EDITED and not shown:
+                st.caption("No values edited yet.")
             missing = review.unextracted(rv)
             if missing and show == FILTER_ALL:
                 with st.expander(f"Not extracted in this run · {len(missing)}", icon=":material/visibility_off:"):
-                    st.caption("The document was read with a smaller field set, so these fields weren't extracted. "
-                               "Run the pipeline for it with `--fields all` to extract them.")
+                    st.caption("This document was processed with fewer fields, so these weren't extracted. To get "
+                               "them, ask your support team to process it again with all fields.")
                     st.markdown(" · ".join(md(review.sentence_case(f.label)) for f in missing))
-            st.caption(":material/info: Corrections are written to BigQuery as reviewer values when you approve or "
-                       "save. The pipeline keeps them when it extracts the file again.")
+            st.caption(":material/info: Your corrections are saved when you approve or save, and they're kept if the "
+                       "file is processed again.")
 
 
-# ------------------------------------------------------------------ review items and history
-def review_items_card(rv: review.Review, tz: str) -> None:
+# ------------------------------------------------------------------ why it needs review, and history
+def why_card(rv: review.Review, items: list[reasons.Concern], tz: str) -> None:
+    """Why the document needs review: a summary sentence, then a step per reason with the facts and evidence behind
+    it and what to do about it."""
     doc = rv.doc
-    items = doc["review_items"]
     decided = doc["decision"] in ("APPROVED", "REJECTED")
-    with st.container(border=True, height="stretch"):
-        controls = card_header("Review items", "What the pipeline flagged and what reviewers left open")
-        if items:
-            controls.badge(plural(len(items), "item"), color="gray" if decided else "orange",
-                           icon=":material/flag:")
+    with st.container(border=True):
+        controls = card_header(
+            "Review reasons" if not items else "Why it was flagged" if decided else "Why it needs review",
+            "What the automatic checks and reviewers flagged, the evidence behind it and what to do about it",
+            help="Page links show the evidence in the document viewer. The schema's Needs attention view lists the "
+                 "fields these reasons are about.")
+        if not items:
+            st.caption(":material/check_circle: Nothing was flagged on this document.")
+            return
+        controls.badge(plural(len(items), "reason"), color="gray" if decided else "orange", icon=":material/flag:")
         if decided:
             st.caption(f":material/task_alt: {data.DECISION_LABELS[doc['decision']]} by "
                        f"{md(doc['reviewer'] or 'a reviewer')} on {components.local_time(doc['decided_at'], tz)}, so "
-                       "these items are closed until the file is extracted again.")
-        if isinstance(doc["error_short"], str):
-            st.error(md(doc["error_short"]), icon=":material/error:")
-        if not items:
-            st.caption("The pipeline flagged nothing on this document.")
-        for category, _, detail in items:
-            info = data.CATEGORIES_BY_LABEL.get(category, data.OTHER_CATEGORY)
-            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
-                st.badge(category, color=info.color, icon=info.icon, help=info.action)
-                st.markdown(md(detail), width="content")
+                       "these reasons are closed until the file is extracted again.")
+        lead = "It was flagged because" if decided else "It needs review because"
+        st.markdown(f"**{lead}** {reasons.summary(items)}.")
+        paged = documents.FileRef.of(doc).kind not in ("doc", "docx")  # Word files are shown as text, without pages
+        for i, item in enumerate(items):
+            category = item.category
+            with st.expander(f":{category.color}-badge[{category.label}] {item.headline}", expanded=not decided,
+                             icon=category.icon, type="step", key=rv.key(f"why_{i}")):
+                for j, finding in enumerate(item.findings):
+                    finding_row(rv, finding, paged, rv.key(f"why_{i}_{j}"))
+                if item.note:
+                    st.caption(item.note)
+                if item.error:
+                    with st.popover("Technical details", type="tertiary", icon=":material/code:",
+                                    help="The error as the system recorded it, for your support team"):
+                        st.code(item.error, language=None, wrap_lines=True, width=640)
+                st.markdown(f":material/arrow_forward: **What to do:** {item.action}")
+
+
+def finding_row(rv: review.Review, finding: reasons.Finding, paged: bool, key: str) -> None:
+    """A fact behind a review reason, with the quote it rests on and a link to its page."""
+    # A field's link highlights its quote, also in a Word file; a page alone can only be shown in a paged file.
+    page = finding.page if finding.page and (finding.field or paged) else None
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        with st.container(gap=None):
+            st.markdown(finding.text, help=finding.help)
+            if finding.quote:
+                st.caption(f"“{md(finding.quote)}”")
+        if page and finding.field:
+            st.button(f"p.{page}", key=key, type="tertiary", on_click=show_evidence,
+                      args=(rv.doc_id, finding.field, page), help=f"Show the quote on page {page}")
+        elif page:
+            st.button(f"p.{page}", key=key, type="tertiary", on_click=set_page, args=(f"rv_page_{rv.doc_id}", page),
+                      help=f"Show page {page}")
 
 
 def history_card(decisions: pd.DataFrame, doc: pd.Series, tz: str) -> None:
     rows = review.history(decisions, doc)
-    with st.container(border=True, height="stretch"):
+    with st.container(border=True):
         controls = card_header("Decision history", "Every decision recorded for this document, newest first")
         if rows.empty:
             st.caption("No decisions yet.")
@@ -570,10 +668,11 @@ def last_run_panel(doc_id: str) -> None:
         del st.session_state["rv_last_run"]
         return
     if last["ok"]:
-        st.success("The file was extracted again. The values below are the new extraction.", icon=":material/check:")
+        st.success("The file was processed again. The values below are the new results.", icon=":material/check:")
     else:
-        st.error("The re-extraction failed. Nothing was changed; see the log.", icon=":material/error:")
-    with st.expander("Pipeline log", icon=":material/terminal:", expanded=not last["ok"]):
+        st.error("Processing the file again failed. Nothing was changed; the technical log below has the details "
+                 "for your support team.", icon=":material/error:")
+    with st.expander("Technical log", icon=":material/terminal:", expanded=False):
         st.code("\n".join(last["lines"]) or "(no output)", language=None, wrap_lines=True)
         if last.get("log"):
             st.caption(f"Full log: `{last['log']}`")
@@ -583,7 +682,7 @@ def last_run_panel(doc_id: str) -> None:
 def save(ctx: Context, decision: str, comment: str, reviewer: str) -> None:
     rv, draft = ctx.rv, ctx.draft
     try:
-        with st.spinner("Saving to BigQuery…", show_time=True):
+        with st.spinner("Saving…", show_time=True):
             review.record(rv, decision, reviewer=reviewer, comment=comment, draft=draft, state=ctx.state)
     except review.ReviewError as error:
         st.error(str(error), icon=":material/error:")
@@ -612,8 +711,8 @@ def decision_form(ctx: Context, decision: str) -> None:
         st.markdown(f"**{plural(draft.count, 'change')} to save**")
         st.dataframe(review.change_table(rv, draft, ctx.state, ctx.names, ctx.clients), hide_index=True,
                      width="stretch")
-        st.caption("Saved as reviewer values, which the pipeline keeps when it extracts the file again. The document's "
-                   "contract family is relinked, so inherited values and links follow the correction.")
+        st.caption("Saved as reviewer values, which are kept if the file is processed again. The other agreements in "
+                   "its contract family are updated too, so inherited values and links follow the correction.")
     elif decision == "APPROVED":
         st.caption("Confirms the extracted metadata as it is and takes the document out of the review queue.")
     elif decision == "REJECTED":
@@ -655,19 +754,22 @@ def reopen_dialog(ctx: Context) -> None:
     decision_form(ctx, "REOPENED")
 
 
-@st.dialog("Extract the file again", width="large", icon=":material/refresh:", on_dismiss="rerun")
+@st.dialog("Process the file again", width="large", icon=":material/refresh:", on_dismiss="rerun")
 def rerun_dialog(ctx: Context) -> None:
     rv = ctx.rv
     plan = review.rerun_plan(rv)
     st.markdown(f"**{md(rv.doc['display_name'])}**  \n:gray[{md(rv.doc['file_label'])}]")
-    st.markdown("The pipeline reads the file again with the same field set and pages, then relinks its contract "
-                "family. Values a reviewer set are kept.")
-    st.code(plan.command, language="bash", wrap_lines=True)
+    st.markdown("The file is read again the same way as before, and its links to related agreements are checked "
+                "again. Values a reviewer set are kept.")
     if plan.problem:
-        st.warning(f"{plan.problem} Run the command where the pipeline is set up; the request is recorded "
-                   "either way.", icon=":material/warning:")
+        st.warning("The file can't be processed from here right now. Your request is recorded, so your support team "
+                   "can process it.", icon=":material/warning:")
+    with st.expander("Technical details", icon=":material/terminal:"):
+        if plan.problem:
+            st.caption(md(plan.problem))
+        st.code(plan.command, language="bash", wrap_lines=True)
     run_now = st.toggle("Run it now", value=plan.problem is None, disabled=plan.problem is not None,
-                        help="Takes a minute or two and calls the model for this one file.")
+                        help="Takes a minute or two.")
     comment = st.text_area("Comment", key="rv_comment_rerun", placeholder="What did the extraction get wrong?",
                            max_chars=1000, height=90)
     reviewer = reviewer_input()
@@ -686,7 +788,7 @@ def rerun_dialog(ctx: Context) -> None:
     if not run_now:
         finish(f"Re-extraction requested for {name}", rv.doc_id, rv.doc_id)
     lines: list[str] = []
-    with st.status("Extracting the file again…", expanded=True) as status:
+    with st.status("Processing the file again…", expanded=False) as status:
         output = st.empty()
 
         def follow(line: str) -> None:
@@ -700,10 +802,10 @@ def rerun_dialog(ctx: Context) -> None:
             code = None
             lines.append(f"{type(error).__name__}: {error}")
         ok = code == 0
-        status.update(label="Extracted again" if ok else "The run failed", state="complete" if ok else "error")
+        status.update(label="Processed again" if ok else "Processing failed", state="complete" if ok else "error")
     st.session_state["rv_last_run"] = {"doc": rv.doc_id, "ok": ok, "lines": lines[-300:],
                                        "log": str(log) if log else None}
-    finish(f"Extracted {name} again" if ok else f"The re-extraction of {name} failed", rv.doc_id, rv.doc_id)
+    finish(f"Processed {name} again" if ok else f"Processing {name} again failed", rv.doc_id, rv.doc_id)
 
 
 def header_actions(actions, ctx: Context) -> None:
@@ -725,8 +827,8 @@ def header_actions(actions, ctx: Context) -> None:
             st.button("Discard", icon=":material/undo:", type="tertiary", on_click=review.discard, args=(rv.doc_id,),
                       key="rv_discard_button", help="Drop your changes to this document")
             if st.button("Save", icon=":material/save:", disabled=bool(draft.errors), key="rv_save",
-                         help="Write your corrections to BigQuery and keep the document in the review queue, for "
-                              "someone to approve"):
+                         help="Save your corrections and keep the document in the review queue, for someone to "
+                              "approve"):
                 opened = save_dialog
         if decided:
             if st.button("Reopen", icon=":material/undo:", key="rv_reopen",
@@ -743,7 +845,7 @@ def header_actions(actions, ctx: Context) -> None:
                          help="The extraction is wrong and can't be corrected here"):
                 opened = reject_dialog
         if st.button("Request re-extraction", icon=":material/refresh:", key="rv_rerun",
-                     help="Run the pipeline for this file again"):
+                     help="Process this file again"):
             opened = rerun_dialog
     if opened is not None:
         opened(ctx)
@@ -765,7 +867,7 @@ def review_document(dataset: data.Dataset, docs: pd.DataFrame, actions, tz: str)
     with st.spinner("Loading the document…"):
         rv = review.open_review(doc)
     if rv is None:
-        st.warning("This document is no longer in BigQuery. Select **Refresh data** in the sidebar.",
+        st.warning("This document is no longer available. Select **Refresh data** in the sidebar.",
                    icon=":material/sync_problem:")
         return
     last_run_panel(doc_id)
@@ -776,17 +878,14 @@ def review_document(dataset: data.Dataset, docs: pd.DataFrame, actions, tz: str)
     draft = review.read_draft(rv, views, state)
     clients = review.client_choices(dataset.clients, str(rv.doc["client_label"]))
     parents = review.parent_choices(review.parent_candidates(dataset.docs, rv.doc), state, names)
+    why_card(rv, reasons.concerns(rv, views, state, dataset, names, tz), tz)
 
     viewer_col, schema_col = st.columns(COLUMNS, gap="small")
     with viewer_col:
-        viewer(rv, focus_view(rv, views))
+        viewer(rv, views)
     with schema_col:
         schema_card(rv, views, draft, state, names, clients, parents, parent_link(dataset.rels, rv.doc))
-    items_col, history_col = st.columns(COLUMNS, gap="small")
-    with items_col:
-        review_items_card(rv, tz)
-    with history_col:
-        history_card(dataset.decisions, rv.doc, tz)
+    history_card(dataset.decisions, rv.doc, tz)
 
     leaves = name not in (review.QUEUE_ALL, review.QUEUE_DECIDED)
     header_actions(actions, Context(rv, draft, state, names, clients,
